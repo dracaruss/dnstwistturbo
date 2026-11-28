@@ -1367,7 +1367,7 @@ def print_table(results, debug=False):
     wm = max(len(x[3]) for x in rows) + 1
     for r, ip, ns, mx in rows:
         tag, col = tag_of(r)
-        reason = reason_text(r)
+        reason = col(reason_text(r, colour=False)) if r['reason'] else ''
         print('{} {:<{wi}} {:<{wn}} {:<{wm}} {} {}'.format(
             Col.c('94', r['domain'].ljust(wd)), ip, ns, mx, col(tag.ljust(13)), reason,
             wi=wi, wn=wn, wm=wm).rstrip())
@@ -1483,6 +1483,7 @@ def main(argv=None):
         log(bold('dnstwistturbo {}'.format(__version__)))
         print_baseline(base)
     else:
+        log('')
         print_brief_baseline(base)
 
     if args.from_json:
@@ -1533,6 +1534,7 @@ def main(argv=None):
     elif args.json:
         print(json.dumps({'baseline': base, 'results': results}, indent=2, default=str))
     else:
+        print()
         print_table(results, args.debug)
         if args.available and available:
             print()
@@ -1566,13 +1568,14 @@ def main(argv=None):
              grn('{} client'.format(counts.get('Client', 0) + counts.get('Confirmed', 0)))]
     log('')
     log('{} registered lookalikes: {}  ({:.0f}s)'.format(len(results), ', '.join(parts), time.time() - t0))
+    log('')
     if not args.no_files:
         log('Saved to {}'.format(out_csv) + ('  (and {}_debug.json)'.format(dom) if args.debug else ''))
     if known and args.debug:
         missed = sorted(k for k in known if k not in {r['domain'] for r in results} and k != dom)
         if missed:
             log('[*] {} domains on the client list did not show up as lookalikes'.format(len(missed)))
-    log(yel(CAVEAT_SHORT) if not args.debug else yel(CAVEAT))
+    log(grn(CAVEAT_SHORT) if not args.debug else grn(CAVEAT))
     return results
 
 

@@ -373,11 +373,22 @@ def simple_output_tests():
     check('no all caps tags or reasons', not any(w in out for w in ('THREAT', 'UNKNOWN', 'CLIENT SITE', 'ACCEPTS')))
     check('reasons start with a capital', all(l.rstrip().split('  ')[-1].strip()[:1].isupper() for l in lines if 'Unknown' in l or 'Threat' in l), lines)
     check('saved line', 'Saved to ' in err)
+    T.Col.on = True
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        T.print_table([R['ac.me-corp.com'], R['acme-corpp.com'], R['acmecorp.com'], R['acmecorp.biz']])
+    T.Col.on = False
+    cl = buf.getvalue().splitlines()
+    check('reason colour matches tag colour', cl[0].endswith('\x1b[1;33mSits under me-corp.com, DNS lookup failed\x1b[0m')
+          and cl[1].endswith('\x1b[1;94mBrand protection registrar, brand protection DNS\x1b[0m')
+          and cl[2].endswith('\x1b[1;32mRedirects to client, client registrar\x1b[0m')
+          and cl[3].endswith('\x1b[1;31mClones client site\x1b[0m'), cl)
+    check('blank lines between sections', err.startswith('\n') and out.startswith('\n') and '\n\nSaved to' in err, (err[:80], out[:40]))
     check('fuzzer names not on screen', 'homoglyph' not in out and 'tld-swap' not in out)
     check('threat line carries tag and short reason', 'Threat' in lines[0] and 'Accepts any mail' in lines[0], lines[0])
     check('no scores or point values in plain output', '+40' not in out and 'owner ' not in out and 'threat 0' not in out)
     check('no baseline block in plain output', '[baseline]' not in err and 'registrar' not in err, err)
-    check('one line header names ownership source', 'ownership: built in' in err.splitlines()[0], err.splitlines()[0])
+    check('one line header names ownership source', 'ownership: built in' in err.splitlines()[1], err.splitlines()[:2])
     check('summary counts line', 'registered lookalikes: 3 threat, 3 unknown' in err, err)
     check('short caveat', "Confirm them against the client's own list" in err)
     tags = [l.split()[-1] for l in lines]
