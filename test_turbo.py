@@ -105,6 +105,7 @@ HTTP = {
     'https://acne-corp.com/': {'chain': [], 'status': 200, 'final_url': 'https://acne-corp.com/', 'body': '<title>acne-corp.com</title>This domain is for sale!'},
     'https://acme-corp.co/': {'chain': [], 'status': 200, 'final_url': 'https://acme-corp.co/', 'body': '<title>Welcome</title>'},
     'http://acmee-corp.com/': {'chain': [], 'status': 200, 'final_url': 'http://acmee-corp.com/', 'body': '<title>Acme Corp | Home</title>'},
+    'https://acmecorp.biz/': {'chain': [], 'status': 200, 'final_url': 'https://acmecorp.biz/', 'body': '<title>Acme Corp | Home</title>'},
     'http://metarefresh.com/': {'chain': [], 'status': 200, 'final_url': 'http://metarefresh.com/',
                                 'body': '<meta http-equiv="refresh" content="0;url=https://www.acme-corp.com/x">'},
 }
@@ -118,6 +119,7 @@ RDAPDOM = {
     'acmee-corp.com': rdap_dom('Hostinger Operations, UAB', 40),
     'acme-corpp.com': rdap_dom('CSC Corporate Domains, Inc.', 2000),
     'acme-corp.org': rdap_dom('GoDaddy.com, LLC', 3000),
+    'acmecorp.biz': rdap_dom('Hostinger Operations, UAB', 2000),
     'acmecorp.io': rdap_dom('Gandi SAS', 500, 'ACME CORP', 'it@acme-corp.com'),
 }
 
@@ -161,6 +163,7 @@ LOOKALIKES = [
     {'fuzzer': 'tld-swap', 'domain': 'acmecorp.io', 'dns_ns': ['ns1.gandi.net']},
     {'fuzzer': 'subdomain', 'domain': 'ac.me-corp.com', 'dns_ns': ['!ServFail']},
     {'fuzzer': 'bitsquatting', 'domain': 'acme-cosp.com'},
+    {'fuzzer': 'tld-swap', 'domain': 'acmecorp.biz', 'dns_a': ['145.0.0.1'], 'dns_ns': ['ns1.dns-parking.com']},
     {'fuzzer': 'insertion', 'domain': 'acme-coro.com', 'dns_a': ['66.77.0.9'], 'dns_mx': ['mx0a-00abc123.pphosted.com']},
 ]
 
@@ -206,13 +209,21 @@ def scenario_tests(extra=(), quiet=False):
     check('acmecorp.io client via registrant email', R['acmecorp.io']['verdict'] == 'CLIENT-OWNED' and any('email' in e for e in R['acmecorp.io']['evidence']), R['acmecorp.io']['evidence'])
     check('acme-coro.com client via same Proofpoint tenant MX', any('same MX as client' in e for e in R['acme-coro.com']['evidence']), R['acme-coro.com']['evidence'])
     check('ServFail row kept as unknown', R['ac.me-corp.com']['verdict'] == 'UNKNOWN')
-    th = open(os.path.join(tmp, 'acme-corp.com_threats.txt')).read().split()
-    mal = open(os.path.join(tmp, 'acme-corp.com_malicious.txt')).read().split()
-    cl = open(os.path.join(tmp, 'acme-corp.com_client.txt')).read().split()
+    import csv
+    rows = list(csv.DictReader(open(os.path.join(tmp, 'acme-corp.com_lookalikes.csv'))))
+    th = [x['domain'] for x in rows if x['ownership'] in ('THREAT', 'UNKNOWN')]
+    mal = [x['domain'] for x in rows if x['ownership'] == 'THREAT']
+    cl = [x['domain'] for x in rows if x['ownership'] in ('CLIENT', 'LIKELY CLIENT', 'CONFIRMED')]
+    check('only one file written (plus debug json in debug mode)', sorted(os.listdir(tmp)) ==
+          ['acme-corp.com_debug.json', 'acme-corp.com_lookalikes.csv', 'dt.json', 'known.txt'], os.listdir(tmp))
+    check('clone on its own makes a THREAT', R['acmecorp.biz']['verdict'] == 'LIKELY MALICIOUS', R['acmecorp.biz']['evidence'])
+    check('red reasons only on THREAT lines', all(r['verdict'] == 'LIKELY MALICIOUS' for r in R.values() if any(x[1] for x in r['reason'])))
+    check('empty subdomain row explains itself', [t for t, _ in R['ac.me-corp.com']['reason']] ==
+          ['sits under me-corp.com', 'DNS lookup failed'], R['ac.me-corp.com']['reason'])
     check('threats list has unknown + malicious only', set(th) == {d for d, r in R.items() if r['verdict'] != 'CLIENT-OWNED'}, th)
     check('malicious list first entry', mal[0] == 'acme-c0rp.com', mal)
     check('client list excludes threats', not set(cl) & set(th))
-    check('json file valid', json.load(open(os.path.join(tmp, 'acme-corp.com_turbo.json')))['caveat'])
+    check('debug json valid', json.load(open(os.path.join(tmp, 'acme-corp.com_debug.json')))['caveat'])
     check('caveat printed', 'Confirm every verdict' in err)
     check('no ANSI in non tty output', '\x1b[' not in out)
     return R, out, err, tmp
@@ -330,7 +341,7 @@ def scopecheck_tests(baseline_results):
     json.dump(rows, open(os.path.join(d, 'results.json'), 'w'))
     open(os.path.join(d, 'mail_domains.txt'), 'w').write('acme-mail.com\n')
     R2, out2, err2, tmp2 = scenario_tests(extra=['--scopecheck', d, '-d', 'acme-intl.com,acme.de'], quiet=True)
-    base = json.load(open(os.path.join(tmp2, 'acme-corp.com_turbo.json')))['baseline']
+    base = json.load(open(os.path.join(tmp2, 'acme-corp.com_debug.json')))['baseline']
     check('scope IPs loaded, red and grey ignored', base['scope_ips'] == {'66.77.0.9': 'green', '64.1.2.200': 'green', '52.1.1.1': 'blue'}, base['scope_ips'])
     check('client netblock from scopecheck', '64.1.2.192/26' in base['nets'])
     check('scopecheck owner org becomes a client name', 'Acme Holdings Inc' in base['org_hints'])
@@ -358,22 +369,24 @@ def simple_output_tests():
     print(out)
     lines = [l for l in out.splitlines() if l.strip()]
     first = lines[0].split()
-    check('plain output starts with the biggest threat, dnstwist style', first[:3] == ['homoglyph', 'acme-c0rp.com', '203.0.113.5'], lines[0])
+    check('plain output starts with the biggest threat, no fuzzer column', first[:2] == ['acme-c0rp.com', '203.0.113.5'], lines[0])
+    check('fuzzer names not on screen', 'homoglyph' not in out and 'tld-swap' not in out)
     check('threat line carries tag and short reason', 'THREAT' in lines[0] and 'ACCEPTS ANY MAIL' in lines[0], lines[0])
     check('no scores or point values in plain output', '+40' not in out and 'owner ' not in out and 'threat 0' not in out)
     check('no baseline block in plain output', '[baseline]' not in err and 'registrar' not in err, err)
     check('one line header names ownership source', 'ownership: built in' in err.splitlines()[0], err.splitlines()[0])
-    check('summary counts line', 'registered lookalikes: 2 threat, 3 unknown' in err, err)
+    check('summary counts line', 'registered lookalikes: 3 threat, 3 unknown' in err, err)
     check('short caveat', "Confirm them against the client's own list" in err)
     tags = [l.split()[-1] for l in lines]
     check('likely client tag for low confidence', any('LIKELY CLIENT' in l and 'acme-corpp.com' in l for l in lines))
     check('confirmed tag from client list', any('CONFIRMED' in l and 'acme-corp.org' in l and 'on client list' in l for l in lines))
     csvf = open(os.path.join(tmp, 'acme-corp.com_lookalikes.csv')).read()
-    check('csv for the client alert', csvf.startswith('fuzzer,domain,ip,ns,mx,ownership,reason') and 'acme-c0rp.com' in csvf)
-    check('all lookalikes txt', len(open(os.path.join(tmp, 'acme-corp.com_lookalikes.txt')).read().split()) == len(R))
+    check('csv for the client alert', csvf.startswith('domain,ip,ns,mx,ownership,reason') and 'acme-c0rp.com' in csvf)
+    check('csv has every lookalike', csvf.count('\n') == len(R) + 1)
+    check('plain mode writes only the csv', sorted(os.listdir(tmp)) == ['acme-corp.com_lookalikes.csv', 'dt.json', 'known.txt'], os.listdir(tmp))
     R2, out2, err2, tmp2 = scenario_tests(extra=['--plain', '--available'], quiet=True)
     check('--available lists unregistered permutations', 'available to register (1)' in out2 and 'acme-cosp.com' in out2
-          and open(os.path.join(tmp2, 'acme-corp.com_available.txt')).read().strip() == 'acme-cosp.com', out2[-300:])
+          and 'acme-cosp.com,,,,AVAILABLE,not registered' in open(os.path.join(tmp2, 'acme-corp.com_lookalikes.csv')).read(), out2[-300:])
     R3, out3, *_ = scenario_tests(extra=[], quiet=True)
     check('--debug adds evidence lines', '+40 MX accepts mail for any recipient' in out3)
 

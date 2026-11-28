@@ -143,7 +143,10 @@ SHORT = {
     'mx_same_shared': 'same mail service', 'mx_null': 'mail disabled', 't_mx_spy': 'ACCEPTS ANY MAIL',
     't_mx_live': 'live MX', 't_login': 'LOGIN PAGE', 't_clone': 'CLONES CLIENT SITE', 't_parked': 'parked',
 }
-RED_KEYS = {'t_mx_spy', 't_login', 't_clone', 't_age_30'}
+# Any of these on a domain with no client evidence makes it a THREAT, shown in red.
+DANGER_KEYS = {'t_mx_spy', 't_login', 't_clone'}
+GENERIC_TITLES = {'home', 'homepage', 'welcome', 'index', 'default', 'untitled', 'coming soon', 'login', 'log in',
+                  'sign in', 'loading', 'redirecting', 'just a moment...', '403 forbidden', '404 not found', 'access denied'}
 
 CLIENT_MIN = 35      # owner score needed to call client owned
 THREAT_MIN = 40      # threat score needed to call likely malicious
@@ -1157,7 +1160,8 @@ def correlate(net, b, entry, opts):
         else:
             if h.get('login'):
                 T('login', 't_login', 'serves a login form')
-            if h.get('title') and b.get('title') and h['title'].strip().lower() == b['title'].strip().lower():
+            t_l, b_l = (h.get('title') or '').strip().lower(), (b.get('title') or '').strip().lower()
+            if t_l and t_l == b_l and len(t_l) >= 6 and t_l not in GENERIC_TITLES:
                 T('clone', 't_clone', 'serves the client page title "{}"'.format(h['title'][:40]))
             if h.get('parked'):
                 parked = True
@@ -1221,7 +1225,7 @@ def correlate(net, b, entry, opts):
     if owner >= CLIENT_MIN and owner >= threat:
         verdict = 'CLIENT-OWNED'
         conf = 'high' if owner >= 70 else 'med' if owner >= 50 else 'low'
-    elif threat >= THREAT_MIN and owner < CLIENT_MIN:
+    elif owner < CLIENT_MIN and (threat >= THREAT_MIN or any(v[2] in DANGER_KEYS for v in thr.values())):
         verdict = 'LIKELY MALICIOUS'
         conf = 'high' if threat >= 70 else 'med' if threat >= 55 else 'low'
     else:
@@ -1252,9 +1256,18 @@ def correlate(net, b, entry, opts):
     elif verdict == 'CLIENT-OWNED':
         reason = [(short(k), False) for p, _, k in o_sorted if p >= 10][:2]
     else:
-        reason = [(short(k), k in RED_KEYS) for p, _, k in t_sorted if p > 0][:3]
+        reason = [(short(k), k in DANGER_KEYS) for p, _, k in t_sorted if p > 0][:3]
         if not reason and parked:
             reason = [('parked', False)]
+        if not reason:
+            parent = reg_domain(d)
+            label = d[:-(len(parent) + 1)] if d.endswith('.' + parent) else ''
+            if label and r['fuzzer'] == 'subdomain':
+                reason.append(('sits under {}'.format(parent), False))
+            if not (a or ns or mx):
+                reason.append(('DNS lookup failed', False))
+            elif not reason:
+                reason.append(('no link to client found', False))
     r.update(owner=owner, threat=threat, verdict=verdict, confidence=conf,
              owner_evidence=[v[1] for v in o_sorted], threat_evidence=[v[1] for v in t_sorted],
              evidence=ev, notes=info, parked=parked, reason=reason)
@@ -1338,7 +1351,6 @@ def print_table(results, debug=False):
         ns = 'NS:' + _cut(r['ns'][0], 32) if r['ns'] else ''
         mx = 'MX:' + _cut(r['mx'][0], 32) if r['mx'] else ''
         rows.append((r, ip, ns, mx))
-    wf = max(len(r['fuzzer']) for r in results) + 1
     wd = max(len(r['domain']) for r in results) + 1
     wi = max(len(x[1]) for x in rows) + 1
     wn = max(len(x[2]) for x in rows) + 1
@@ -1346,12 +1358,13 @@ def print_table(results, debug=False):
     for r, ip, ns, mx in rows:
         tag, col = tag_of(r)
         reason = ', '.join(red(t) if is_red else t for t, is_red in r['reason'])
-        print('{:<{wf}} {:<{wd}} {:<{wi}} {:<{wn}} {:<{wm}} {} {}'.format(
-            r['fuzzer'], r['domain'], ip, ns, mx, col(tag.ljust(13)), reason,
-            wf=wf, wd=wd, wi=wi, wn=wn, wm=wm).rstrip())
+        print('{} {:<{wi}} {:<{wn}} {:<{wm}} {} {}'.format(
+            Col.c('34', r['domain'].ljust(wd)), ip, ns, mx, col(tag.ljust(13)), reason,
+            wi=wi, wn=wn, wm=wm).rstrip())
         if debug:
-            print(dim('    owner {} threat {}  {}  {}'.format(r['owner'], r['threat'], r['hosting'] or 'no A record',
-                                                            '; '.join(r['evidence'] + r['notes']) or 'no signals')))
+            print(dim('    {}  owner {} threat {}  {}  {}'.format(
+                r['fuzzer'], r['owner'], r['threat'], r['hosting'] or 'no A record',
+                '; '.join(r['evidence'] + r['notes']) or 'no signals')))
 
 
 def print_brief_baseline(b):
@@ -1514,30 +1527,26 @@ def main(argv=None):
         if args.available and available:
             print()
             print('unregistered, available to register ({}):'.format(len(available)))
-            wf = max(len(a.get('fuzzer', '')) for a in available) + 1
-            for a in sorted(available, key=lambda x: (x.get('fuzzer', ''), x['domain'])):
-                print('{:<{wf}} {}'.format(a.get('fuzzer', ''), a['domain'], wf=wf))
+            for a in sorted(available, key=lambda x: x['domain']):
+                print(Col.c('34', a['domain']))
 
     if not args.no_files:
-        os.makedirs(args.outdir, exist_ok=True)
-        pre = os.path.join(args.outdir, dom)
-        with open(pre + '_turbo.json', 'w') as f:
-            json.dump({'baseline': base, 'results': results, 'generated': datetime.now(timezone.utc),
-                       'version': __version__, 'caveat': CAVEAT}, f, indent=2, default=str)
-        lists = [('_lookalikes.txt', [r['domain'] for r in results]), ('_threats.txt', threats),
-                 ('_malicious.txt', malicious), ('_client.txt', client)]
-        if args.available:
-            lists.append(('_available.txt', sorted(a['domain'] for a in available)))
-        for suffix, items in lists:
-            with open(pre + suffix, 'w') as f:
-                f.write('\n'.join(items) + ('\n' if items else ''))
         import csv
-        with open(pre + '_lookalikes.csv', 'w', newline='') as f:
+        os.makedirs(args.outdir, exist_ok=True)
+        out_csv = os.path.join(args.outdir, dom + '_lookalikes.csv')
+        with open(out_csv, 'w', newline='') as f:
             w = csv.writer(f)
-            w.writerow(['fuzzer', 'domain', 'ip', 'ns', 'mx', 'ownership', 'reason'])
+            w.writerow(['domain', 'ip', 'ns', 'mx', 'ownership', 'reason'])
             for r in results:
-                w.writerow([r['fuzzer'], r['domain'], ' '.join(r['ips']), ' '.join(r['ns']), ' '.join(r['mx']),
+                w.writerow([r['domain'], ' '.join(r['ips']), ' '.join(r['ns']), ' '.join(r['mx']),
                             tag_of(r)[0], ', '.join(t for t, _ in r['reason'])])
+            if args.available:
+                for a in sorted(available, key=lambda x: x['domain']):
+                    w.writerow([a['domain'], '', '', '', 'AVAILABLE', 'not registered'])
+        if args.debug:
+            with open(os.path.join(args.outdir, dom + '_debug.json'), 'w') as f:
+                json.dump({'baseline': base, 'results': results, 'generated': datetime.now(timezone.utc),
+                           'version': __version__, 'caveat': CAVEAT}, f, indent=2, default=str)
 
     counts = {}
     for r in results:
@@ -1548,7 +1557,7 @@ def main(argv=None):
     log('')
     log('{} registered lookalikes: {}  ({:.0f}s)'.format(len(results), ', '.join(parts), time.time() - t0))
     if not args.no_files:
-        log('files: {}_lookalikes.csv, _threats.txt, _malicious.txt, _client.txt, _turbo.json'.format(pre))
+        log('saved: {}'.format(out_csv) + ('  (and {}_debug.json)'.format(dom) if args.debug else ''))
     if known and args.debug:
         missed = sorted(k for k in known if k not in {r['domain'] for r in results} and k != dom)
         if missed:
