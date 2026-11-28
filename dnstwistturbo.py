@@ -1306,8 +1306,8 @@ def main(argv=None):
                    help='client name as it may appear in WHOIS or RDAP, repeatable (same as scopecheck -c)')
     p.add_argument('-d', '--domain', dest='extra_domains', action='append', default=[], metavar='DOMAIN',
                    help='other client domain, repeatable (same as scopecheck -d)')
-    p.add_argument('--scopecheck', metavar='DIR',
-                   help='scopecheck output folder or results.json (default: newest scopecheck_* folder found automatically)')
+    p.add_argument('--scopecheck', metavar='DIR', nargs='?', const='auto',
+                   help='scopecheck output folder or results.json (default, or with no value: newest scopecheck_* folder found automatically)')
     p.add_argument('--no-scopecheck-results', action='store_true',
                    help='do not look for or use scopecheck results')
     p.add_argument('--scopecheck-py', metavar='FILE', help='path to scopecheck.py if it is not beside this script')
@@ -1359,8 +1359,10 @@ def main(argv=None):
 
     load_scopecheck(args.scopecheck_py)
     scope = None
-    if not args.scopecheck and not args.no_scopecheck_results:
+    if args.scopecheck in (None, 'auto') and not args.no_scopecheck_results:
         args.scopecheck = find_scopecheck_results()
+    elif args.scopecheck == 'auto':
+        args.scopecheck = None
     if args.scopecheck:
         try:
             scope = load_scopecheck_results(args.scopecheck)
