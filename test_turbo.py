@@ -10,6 +10,7 @@ import ssl
 import sys
 import tempfile
 import threading
+import time
 import contextlib
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -346,12 +347,40 @@ def scopecheck_tests(baseline_results):
     check('broken scopecheck import falls back cleanly', m is None and T.SC is None and 'built in' in e.getvalue())
 
 
+def autodetect_tests():
+    # mirror ~/labrat/<client>/{dnstwistturbo,IP-Scope-Checker/scopecheck_*}
+    root = tempfile.mkdtemp()
+    os.makedirs(os.path.join(root, 'dnstwistturbo'))
+    old = os.path.join(root, 'IP-Scope-Checker', 'scopecheck_20261120_090000')
+    new = os.path.join(root, 'IP-Scope-Checker', 'scopecheck_20261127_141429')
+    for d, ip in ((old, '8.8.4.4'), (new, '66.77.0.9')):
+        os.makedirs(d)
+        json.dump([{'tier': 'green', 'base_note': 'IP leased from X.', 'ips': [ip], 'owners': {}, 'client_domain_hit': ''}],
+                  open(os.path.join(d, 'results.json'), 'w'))
+    t = time.time()
+    os.utime(os.path.join(old, 'results.json'), (t - 7 * 86400, t - 7 * 86400))
+    here, T.HERE = T.HERE, os.path.join(root, 'dnstwistturbo')
+    cwd = os.getcwd()
+    os.chdir(T.HERE)
+    try:
+        check('auto detect picks newest scopecheck run', T.find_scopecheck_results() == os.path.join(new, 'results.json'),
+              T.find_scopecheck_results())
+        R, out, err, tmp = scenario_tests(quiet=True)
+        check('auto detected run seeds baseline', R['acme-coro.com']['confidence'] == 'high' and 'scopecheck_20261127_141429' in err, err[:500])
+        R2, out2, err2, _ = scenario_tests(extra=['--no-scopecheck-results'], quiet=True)
+        check('--no-scopecheck-results disables it', 'none found' in err2 and R2['acme-coro.com']['confidence'] == 'low')
+    finally:
+        T.HERE = here
+        os.chdir(cwd)
+
+
 if __name__ == '__main__':
     unit_tests()
     live_local_tests()
     real_loader = T.load_scopecheck
     T.load_scopecheck = lambda path=None: None
     R0, *_ = scenario_tests()
+    autodetect_tests()
     T.load_scopecheck = real_loader
     if os.path.isfile(SC_FILE):
         scopecheck_tests(R0)

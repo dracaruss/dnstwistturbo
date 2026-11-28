@@ -51,12 +51,14 @@ Run `python3 dnstwistturbo.py -h` to see every option, including switches that s
 
 scopecheck runs first in the methodology, so dnstwistturbo builds on it and never the other way round. The easiest layout is to clone both repos side by side in one engagement folder, so that dnstwistturbo and IP-Scope-Checker sit next to each other. dnstwistturbo looks one folder up and finds scopecheck.py on its own, with no copying. It also finds scopecheck.py if it sits in the same folder or the folder you run from. Once found, dnstwistturbo uses its ownership lookup, its provider list and its client name matching, so the two tools agree on who owns an IP. If scopecheck.py lives somewhere else, point to it with `--scopecheck-py` or the `SCOPECHECK_PY` environment variable. If it cannot be found, dnstwistturbo falls back to its own built in lookup, and the baseline line at the top of the output tells you which one was used.
 
-To reuse a finished scopecheck run, pass its output folder with `--scopecheck`. dnstwistturbo then treats the IPs scopecheck marked testable or testable with caveats as client IPs, adds any netblocks registered to the client, and adds the client domains from mail_domains.txt. A lookalike that resolves to one of the client's testable IPs is then scored as strongly client owned.
+dnstwistturbo also finds your scopecheck results by itself. It picks the newest scopecheck_ folder that holds a results.json, looking in the IP-Scope-Checker repo, in its own folder, in the folder you run it from, and in the other folders one level up. It then treats the IPs scopecheck marked testable or testable with caveats as client IPs, adds any netblocks registered to the client, and adds the client domains from mail_domains.txt. A lookalike that resolves to one of the client's testable IPs is then scored as strongly client owned. The baseline at the top of the output names the scopecheck run it used and how old it is, so you can spot a stale run.
 
 ```
-python3 scopecheck.py -i scope.txt -c "Acme Corp" -d acme.com -o sc_acme
-python3 dnstwistturbo.py acme.com -c "Acme Corp" --scopecheck sc_acme -o turbo_acme
+cd ../IP-Scope-Checker && python3 scopecheck.py -i scope.txt -c "Acme Corp" -d acme.com
+cd ../dnstwistturbo && python3 dnstwistturbo.py acme.com -c "Acme Corp"
 ```
+
+To use a specific run instead of the newest one, pass its folder with `--scopecheck`. To ignore scopecheck results completely, use `--no-scopecheck-results`.
 
 The client owned lookalikes in the `_client.txt` file can go back into scopecheck as new scope candidates once the client confirms them.
 

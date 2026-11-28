@@ -22,7 +22,7 @@ A dnstwist.py sitting beside this script also works.
 
 Quick use:
   python3 dnstwistturbo.py acme.com -c "Acme Corp"
-  python3 dnstwistturbo.py acme.com -c "Acme Corp" -d acme-mail.com --scopecheck scopecheck_20261127_101500/
+  python3 dnstwistturbo.py acme.com -c "Acme Corp" -d acme-mail.com      (finds ../IP-Scope-Checker results itself)
   python3 dnstwistturbo.py acme.com --known client_domains.txt -o out/
   python3 dnstwistturbo.py acme.com --list > lookalikes.txt
   dnstwist -r -a -m -f json acme.com > dt.json; python3 dnstwistturbo.py acme.com --from-json dt.json
@@ -31,7 +31,8 @@ scopecheck integration (one way, scopecheck never needs this tool):
   When scopecheck.py sits beside this script, in the current folder, or at
   $SCOPECHECK_PY, its RDAP ownership lookup, provider list and client name
   matching are used, so both tools reach the same ownership answers.
-  --scopecheck DIR reads a finished scopecheck run and adds the client IPs,
+  The newest scopecheck_*/results.json is found automatically (or pass
+  --scopecheck DIR); it adds the client IPs,
   netblocks registered to the client and client domains it verified.
 """
 
@@ -913,6 +914,26 @@ def load_scopecheck_results(path):
     return s
 
 
+def find_scopecheck_results():
+    """
+    Newest scopecheck_*/results.json, searched in the scopecheck.py folder,
+    the sibling ../IP-Scope-Checker repo, this folder, the current folder and
+    every other sibling folder. Returns the path or None.
+    """
+    import glob
+    parent = os.path.dirname(HERE)
+    roots = ([os.path.dirname(SC_PATH)] if SC_PATH else []) + \
+        [os.path.join(parent, 'IP-Scope-Checker'), HERE, os.getcwd()] + sorted(glob.glob(os.path.join(parent, '*')))
+    found, seen = set(), set()
+    for r in roots:
+        r = os.path.abspath(r)
+        if r in seen or not os.path.isdir(r):
+            continue
+        seen.add(r)
+        found |= set(glob.glob(os.path.join(r, 'scopecheck_*', 'results.json')))
+    return max(found, key=os.path.getmtime) if found else None
+
+
 def build_baseline(net, domain, org_hints, known, extra_domains=(), scope=None):
     b = {'domain': domain, 'base': reg_domain(domain)}
     scope = scope or {'ips': {}, 'nets': set(), 'orgs': set(), 'domains': set()}
@@ -965,8 +986,16 @@ def print_baseline(b):
     log('  ownership {}'.format('scopecheck.py ({})'.format(SC_PATH) if SC is not None else 'built in (scopecheck.py not found)'))
     if b.get('scope_file'):
         n_green = sum(1 for v in b['scope_ips'].values() if v == 'green')
+        try:
+            hours = (time.time() - os.path.getmtime(b['scope_file'])) / 3600
+            age = '{:.0f}h old'.format(hours) if hours < 48 else '{:.0f} days old'.format(hours / 24)
+        except OSError:
+            age = 'age unknown'
         log('  scope     {} IPs from scopecheck ({} testable, {} with caveats), {} client netblocks'.format(
             len(b['scope_ips']), n_green, len(b['scope_ips']) - n_green, b.get('scope_nets', 0)))
+        log('  scope run {} ({})'.format(os.path.dirname(b['scope_file']), age))
+    else:
+        log('  scope run ' + dim('none found (run scopecheck first, or pass --scopecheck DIR)'))
     extra = [d for d in b['bases'] if d not in (b['domain'], b['base'])]
     if extra:
         log('  domains   {}'.format(', '.join(extra[:8]) + (' ...' if len(extra) > 8 else '')))
@@ -1278,7 +1307,9 @@ def main(argv=None):
     p.add_argument('-d', '--domain', dest='extra_domains', action='append', default=[], metavar='DOMAIN',
                    help='other client domain, repeatable (same as scopecheck -d)')
     p.add_argument('--scopecheck', metavar='DIR',
-                   help='scopecheck output folder or results.json; its verified client IPs, netblocks and domains seed the baseline')
+                   help='scopecheck output folder or results.json (default: newest scopecheck_* folder found automatically)')
+    p.add_argument('--no-scopecheck-results', action='store_true',
+                   help='do not look for or use scopecheck results')
     p.add_argument('--scopecheck-py', metavar='FILE', help='path to scopecheck.py if it is not beside this script')
     p.add_argument('--known', metavar='FILE', help='client supplied list of their registered domains, one per line')
     p.add_argument('--from-json', metavar='FILE', help='use existing dnstwist JSON instead of running dnstwist')
@@ -1328,6 +1359,8 @@ def main(argv=None):
 
     load_scopecheck(args.scopecheck_py)
     scope = None
+    if not args.scopecheck and not args.no_scopecheck_results:
+        args.scopecheck = find_scopecheck_results()
     if args.scopecheck:
         try:
             scope = load_scopecheck_results(args.scopecheck)
