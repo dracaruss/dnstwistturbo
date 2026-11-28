@@ -176,7 +176,12 @@ def run_scenario(extra=()):
     T.Net = FakeNet
     out, err = io.StringIO(), io.StringIO()
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-        res = T.main(['acme-corp.com', '--from-json', js, '--known', known, '-o', tmp, '-c', 'Acme Corp'] + list(extra))
+        args = ['acme-corp.com', '--from-json', js, '--known', known, '-o', tmp, '-c', 'Acme Corp'] + list(extra)
+        if '--plain' in args:
+            args.remove('--plain')
+        else:
+            args.append('--debug')
+        res = T.main(args)
     return {r['domain']: r for r in res}, out.getvalue(), err.getvalue(), tmp
 
 
@@ -347,6 +352,32 @@ def scopecheck_tests(baseline_results):
     check('broken scopecheck import falls back cleanly', m is None and T.SC is None and 'built in' in e.getvalue())
 
 
+def simple_output_tests():
+    R, out, err, tmp = scenario_tests(extra=['--plain'], quiet=True)
+    print(err)
+    print(out)
+    lines = [l for l in out.splitlines() if l.strip()]
+    first = lines[0].split()
+    check('plain output starts with the biggest threat, dnstwist style', first[:3] == ['homoglyph', 'acme-c0rp.com', '203.0.113.5'], lines[0])
+    check('threat line carries tag and short reason', 'THREAT' in lines[0] and 'ACCEPTS ANY MAIL' in lines[0], lines[0])
+    check('no scores or point values in plain output', '+40' not in out and 'owner ' not in out and 'threat 0' not in out)
+    check('no baseline block in plain output', '[baseline]' not in err and 'registrar' not in err, err)
+    check('one line header names ownership source', 'ownership: built in' in err.splitlines()[0], err.splitlines()[0])
+    check('summary counts line', 'registered lookalikes: 2 threat, 3 unknown' in err, err)
+    check('short caveat', "Confirm them against the client's own list" in err)
+    tags = [l.split()[-1] for l in lines]
+    check('likely client tag for low confidence', any('LIKELY CLIENT' in l and 'acme-corpp.com' in l for l in lines))
+    check('confirmed tag from client list', any('CONFIRMED' in l and 'acme-corp.org' in l and 'on client list' in l for l in lines))
+    csvf = open(os.path.join(tmp, 'acme-corp.com_lookalikes.csv')).read()
+    check('csv for the client alert', csvf.startswith('fuzzer,domain,ip,ns,mx,ownership,reason') and 'acme-c0rp.com' in csvf)
+    check('all lookalikes txt', len(open(os.path.join(tmp, 'acme-corp.com_lookalikes.txt')).read().split()) == len(R))
+    R2, out2, err2, tmp2 = scenario_tests(extra=['--plain', '--available'], quiet=True)
+    check('--available lists unregistered permutations', 'available to register (1)' in out2 and 'acme-cosp.com' in out2
+          and open(os.path.join(tmp2, 'acme-corp.com_available.txt')).read().strip() == 'acme-cosp.com', out2[-300:])
+    R3, out3, *_ = scenario_tests(extra=[], quiet=True)
+    check('--debug adds evidence lines', '+40 MX accepts mail for any recipient' in out3)
+
+
 def autodetect_tests():
     # mirror ~/labrat/<client>/{dnstwistturbo,IP-Scope-Checker/scopecheck_*}
     root = tempfile.mkdtemp()
@@ -380,6 +411,7 @@ if __name__ == '__main__':
     real_loader = T.load_scopecheck
     T.load_scopecheck = lambda path=None: None
     R0, *_ = scenario_tests()
+    simple_output_tests()
     autodetect_tests()
     T.load_scopecheck = real_loader
     if os.path.isfile(SC_FILE):

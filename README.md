@@ -64,7 +64,18 @@ The client owned lookalikes in the `_client.txt` file can go back into scopechec
 
 ## Output
 
-Each lookalike gets a verdict of CLIENT-OWNED in green, UNKNOWN in yellow, or LIKELY MALICIOUS in red, along with a confidence level and the evidence behind it. Every run also writes four files to the output folder. The file ending in `_threats.txt` holds the unknown and malicious domains, `_malicious.txt` holds only the malicious ones, `_client.txt` holds the client owned ones, and `_turbo.json` holds the full results.
+The main output is the dnstwist list of registered lookalikes. Each line shows the fuzzer, the domain, its IP, its nameserver and its mail server, followed by an ownership tag and a short reason. The worst threats come first, so the top of the list is what you alert the client about.
+
+```
+homoglyph    acme-c0rp.com   203.0.113.5   NS:ns1.digitalocean.com  MX:mail.acme-c0rp.com  THREAT     ACCEPTS ANY MAIL, registered 10d ago
+omission     acmecorp.com    104.16.2.2    NS:ada.ns.cloudflare.com                         CLIENT     redirects to client, client registrar
+```
+
+THREAT is shown in red and marks a lookalike with real danger signs, such as a mail server that accepts mail for any address or a login page. UNKNOWN in yellow means nothing ties the domain to the client. LIKELY CLIENT in blue means there is some evidence the client owns it, and CLIENT or CONFIRMED in green means the evidence is strong or the domain is on the client's own list. Reasons written in capitals and red are the serious ones.
+
+Add `--debug` to see the baseline fingerprint of the real domain, the scores and the full evidence behind every tag. Add `--available` to also list the lookalikes nobody has registered yet, which the client may want to register defensively.
+
+Every run writes these files to the output folder. The `_lookalikes.csv` file is the full list with ownership tags, ready for the client alert. The `_lookalikes.txt` file lists every registered lookalike, `_threats.txt` lists the unknown and threat domains, `_malicious.txt` lists only the threats, `_client.txt` lists the client owned ones, and `_turbo.json` holds everything. With `--available` there is also an `_available.txt` file.
 
 ## Test
 

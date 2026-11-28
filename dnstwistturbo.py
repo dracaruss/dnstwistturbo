@@ -129,6 +129,22 @@ W = {
     't_parked':           -10,   # parked page or parking NS
 }
 
+# Short labels for the normal output. Full wording and points show with --debug.
+SHORT = {
+    'ip_scope': 'IP in client scope', 'ip_exact': 'client IP', 'ip_exact_cloud': 'client cloud IP',
+    'ip_exact_hosting': 'client hosting IP', 'ip_exact_shared': 'same CDN IP', 'ip_netblock': 'client netblock',
+    'ip_org_hint': 'client netblock', 'ip_asn': 'client ASN', 'ip_hostorg': 'client host', 'ip_asn_shared': 'same provider',
+    'ns_client_domain': 'client NS', 'ns_route53_set': 'client Route53 NS', 'ns_cloudflare_pair': 'client Cloudflare NS',
+    'ns_custom': 'client NS', 'ns_bp_same': 'brand protection DNS', 'ns_bp': 'brand protection DNS',
+    'ns_partial_pair': 'similar NS', 'ns_generic': 'same DNS host', 'http_redirect': 'redirects to client',
+    'tls_same_cert': 'client cert', 'tls_san': 'cert names client', 'tls_org': 'cert org is client',
+    'reg_email': 'registrant is client', 'reg_org': 'registrant is client', 'registrar_bp_same': 'client registrar',
+    'registrar_bp': 'brand protection registrar', 'mx_client_domain': 'client MX', 'mx_same_tenant': 'client MX',
+    'mx_same_shared': 'same mail service', 'mx_null': 'mail disabled', 't_mx_spy': 'ACCEPTS ANY MAIL',
+    't_mx_live': 'live MX', 't_login': 'LOGIN PAGE', 't_clone': 'CLONES CLIENT SITE', 't_parked': 'parked',
+}
+RED_KEYS = {'t_mx_spy', 't_login', 't_clone', 't_age_30'}
+
 CLIENT_MIN = 35      # owner score needed to call client owned
 THREAT_MIN = 40      # threat score needed to call likely malicious
 
@@ -283,6 +299,7 @@ def red(s): return Col.c('1;31', s)
 def yel(s): return Col.c('1;33', s)
 def grn(s): return Col.c('1;32', s)
 def cya(s): return Col.c('36', s)
+def blu(s): return Col.c('1;34', s)
 def dim(s): return Col.c('2', s)
 def bold(s): return Col.c('1', s)
 
@@ -1031,13 +1048,13 @@ def correlate(net, b, entry, opts):
 
     def O(cat, key, tag):
         pts = W[key]
-        if pts > own.get(cat, (0, ''))[0]:
-            own[cat] = (pts, tag)
+        if pts > own.get(cat, (0, '', ''))[0]:
+            own[cat] = (pts, tag, key)
 
     def T(cat, key, tag):
         pts = W[key]
         if cat not in thr or abs(pts) > abs(thr[cat][0]):
-            thr[cat] = (pts, tag)
+            thr[cat] = (pts, tag, key)
 
     a = clean(entry.get('dns_a')) + clean(entry.get('dns_aaaa'))
     ns = sorted(set(clean(entry.get('dns_ns'))))
@@ -1199,8 +1216,8 @@ def correlate(net, b, entry, opts):
     if parked:
         T('parked', 't_parked', 'parked')
 
-    owner = min(100, sum(p for p, _ in own.values()))
-    threat = max(0, min(100, sum(p for p, _ in thr.values())))
+    owner = min(100, sum(v[0] for v in own.values()))
+    threat = max(0, min(100, sum(v[0] for v in thr.values())))
     if owner >= CLIENT_MIN and owner >= threat:
         verdict = 'CLIENT-OWNED'
         conf = 'high' if owner >= 70 else 'med' if owner >= 50 else 'low'
@@ -1220,11 +1237,27 @@ def correlate(net, b, entry, opts):
             info.append('tool inferred {} but client list says owned'.format(verdict.lower()))
         verdict, conf = 'CLIENT-OWNED', 'confirmed'
 
-    ev = ['+{} {}'.format(p, t) for p, t in sorted(own.values(), reverse=True)]
-    ev += ['{}{} {}'.format('+' if p >= 0 else '', p, t) for p, t in sorted(thr.values(), reverse=True)]
+    o_sorted = sorted(own.values(), reverse=True)
+    t_sorted = sorted(thr.values(), reverse=True)
+    ev = ['+{} {}'.format(p, t) for p, t, _ in o_sorted]
+    ev += ['{}{} {}'.format('+' if p >= 0 else '', p, t) for p, t, _ in t_sorted]
+
+    # one short reason for the normal (non debug) output
+    def short(key):
+        if key.startswith('t_age_'):
+            return 'registered {}d ago'.format(r.get('age_days', '?'))
+        return SHORT.get(key, key)
+    if verdict == 'CLIENT-OWNED' and conf == 'confirmed':
+        reason = [('on client list', False)]
+    elif verdict == 'CLIENT-OWNED':
+        reason = [(short(k), False) for p, _, k in o_sorted if p >= 10][:2]
+    else:
+        reason = [(short(k), k in RED_KEYS) for p, _, k in t_sorted if p > 0][:3]
+        if not reason and parked:
+            reason = [('parked', False)]
     r.update(owner=owner, threat=threat, verdict=verdict, confidence=conf,
-             owner_evidence=[t for _, t in own.values()], threat_evidence=[t for _, t in thr.values()],
-             evidence=ev, notes=info, parked=parked)
+             owner_evidence=[v[1] for v in o_sorted], threat_evidence=[v[1] for v in t_sorted],
+             evidence=ev, notes=info, parked=parked, reason=reason)
     return r
 
 
@@ -1271,27 +1304,72 @@ def run_dnstwist(args):
 ORDER = {'LIKELY MALICIOUS': 0, 'UNKNOWN': 1, 'CLIENT-OWNED': 2}
 
 
-def colour_verdict(v, width):
-    s = v.ljust(width)
-    return red(s) if v == 'LIKELY MALICIOUS' else yel(s) if v == 'UNKNOWN' else grn(s)
+def tag_of(r):
+    """Display tag and colour: red THREAT, yellow UNKNOWN, blue LIKELY CLIENT, green CLIENT."""
+    v, c = r['verdict'], r['confidence']
+    if v == 'LIKELY MALICIOUS':
+        return 'THREAT', red
+    if v == 'UNKNOWN':
+        return 'UNKNOWN', yel
+    if c == 'confirmed':
+        return 'CONFIRMED', grn
+    if c == 'low':
+        return 'LIKELY CLIENT', blu
+    return 'CLIENT', grn
 
 
-def print_table(results):
+def sort_key(r):
+    rank = {'THREAT': 0, 'UNKNOWN': 1, 'LIKELY CLIENT': 2, 'CLIENT': 3, 'CONFIRMED': 4}[tag_of(r)[0]]
+    return (rank, -r['threat'], -r['owner'], r['fuzzer'], r['domain'])
+
+
+def _cut(s, n):
+    return s if len(s) <= n else s[:n - 1] + '~'
+
+
+def print_table(results, debug=False):
+    """dnstwist style lines with the ownership tag at the end."""
     if not results:
         print('No registered lookalikes found.')
         return
-    wd = max(len(r['domain']) for r in results) + 1
-    wf = max(len(r['fuzzer']) for r in results) + 1
-    print(bold('{:<17}{:<10}{:<{wd}}{:<{wf}}{:>4} {:>4}  {}'.format(
-        'VERDICT', 'CONF', 'DOMAIN', 'FUZZER', 'OWN', 'THR', 'HOSTING / EVIDENCE', wd=wd, wf=wf)))
+    rows = []
     for r in results:
-        ev = '; '.join(r['evidence'] + r['notes']) or 'no correlating signals'
-        host = r['hosting'] or 'no A record'
-        print('{}{:<10}{:<{wd}}{}{:>4} {:>4}  {}  {}'.format(
-            colour_verdict(r['verdict'], 17), r['confidence'], r['domain'],
-            cya(r['fuzzer'].ljust(wf)), r['owner'], r['threat'], dim(host), ev, wd=wd))
+        ip = (r['ips'] or ['-'])[0]
+        ns = 'NS:' + _cut(r['ns'][0], 32) if r['ns'] else ''
+        mx = 'MX:' + _cut(r['mx'][0], 32) if r['mx'] else ''
+        rows.append((r, ip, ns, mx))
+    wf = max(len(r['fuzzer']) for r in results) + 1
+    wd = max(len(r['domain']) for r in results) + 1
+    wi = max(len(x[1]) for x in rows) + 1
+    wn = max(len(x[2]) for x in rows) + 1
+    wm = max(len(x[3]) for x in rows) + 1
+    for r, ip, ns, mx in rows:
+        tag, col = tag_of(r)
+        reason = ', '.join(red(t) if is_red else t for t, is_red in r['reason'])
+        print('{:<{wf}} {:<{wd}} {:<{wi}} {:<{wn}} {:<{wm}} {} {}'.format(
+            r['fuzzer'], r['domain'], ip, ns, mx, col(tag.ljust(13)), reason,
+            wf=wf, wd=wd, wi=wi, wn=wn, wm=wm).rstrip())
+        if debug:
+            print(dim('    owner {} threat {}  {}  {}'.format(r['owner'], r['threat'], r['hosting'] or 'no A record',
+                                                            '; '.join(r['evidence'] + r['notes']) or 'no signals')))
 
 
+def print_brief_baseline(b):
+    own = 'scopecheck' if SC is not None else 'built in'
+    scope = 'none'
+    if b.get('scope_file'):
+        try:
+            hours = (time.time() - os.path.getmtime(b['scope_file'])) / 3600
+            age = '{:.0f}h old'.format(hours) if hours < 48 else '{:.0f} days old'.format(hours / 24)
+        except OSError:
+            age = '?'
+        scope = '{} ({})'.format(os.path.basename(os.path.dirname(b['scope_file'])), age)
+    log('{}  ownership: {}  scopecheck run: {}'.format(bold(b['domain']), own, scope))
+    if not b['ip_info'] and not b['ns']:
+        log(red('[!] {} did not resolve. Check the domain or your DNS before trusting the ownership tags.'.format(b['domain'])))
+
+
+CAVEAT_SHORT = 'Ownership tags are inferred. Confirm them against the client\'s own list of registered domains.'
 CAVEAT = ('Ownership is inferred, not proven. Registrant data is often redacted, so these verdicts '
           'rest on infrastructure, certificate, redirect and mail signals. Confirm every verdict '
           'against the client\'s own list of registered domains before reporting.')
@@ -1328,6 +1406,9 @@ def main(argv=None):
     p.add_argument('--no-tls', action='store_true', help='skip TLS certificate checks')
     p.add_argument('--no-whois', action='store_true', help='skip RDAP and WHOIS registration lookups')
     p.add_argument('--no-mxcheck', action='store_true', help='skip the dnstwist MX honeypot check (port 25)')
+    p.add_argument('--available', action='store_true',
+                   help='also list unregistered lookalikes the client could register defensively')
+    p.add_argument('--debug', action='store_true', help='show the baseline, scores and full evidence for every domain')
     p.add_argument('--no-color', action='store_true')
     p.add_argument('--version', action='version', version=__version__)
     args = p.parse_args(argv)
@@ -1372,27 +1453,32 @@ def main(argv=None):
 
     net = Net(timeout=args.timeout, nameservers=(args.nameservers or '').split(',') if args.nameservers else None)
 
-    log(bold('dnstwistturbo {}  target {}'.format(__version__, dom)))
+    dbg = (lambda m: log(m)) if args.debug else (lambda m: None)
     t0 = time.time()
     base = build_baseline(net, dom, args.org, known, args.extra_domains, scope)
-    print_baseline(base)
+    if args.debug:
+        log(bold('dnstwistturbo {}'.format(__version__)))
+        print_baseline(base)
+    else:
+        print_brief_baseline(base)
 
     if args.from_json:
         with open(args.from_json, encoding='utf-8') as f:
             rows = json.load(f)
-        log('[*] loaded {} rows from {}'.format(len(rows), args.from_json))
+        dbg('[*] loaded {} rows from {}'.format(len(rows), args.from_json))
     else:
         rows = run_dnstwist(args)
 
-    look = []
+    look, available = [], []
     for row in rows:
         d = (row.get('domain') or '').lower()
         if not d or row.get('fuzzer') == '*original' or d == dom:
             continue
         if not any(clean(row.get(k)) or row.get(k) for k in ('dns_a', 'dns_aaaa', 'dns_ns', 'dns_mx')):
+            available.append(row)
             continue
         look.append(row)
-    log('[*] {} registered lookalikes, correlating with {} workers'.format(len(look), args.workers))
+    dbg('[*] {} registered lookalikes, correlating with {} workers'.format(len(look), args.workers))
 
     results, n = [], 0
     with cf.ThreadPoolExecutor(max_workers=max(1, args.workers)) as ex:
@@ -1406,14 +1492,14 @@ def main(argv=None):
                     row = futs[fut]
                     log(yel('\n[!] {} failed: {}'.format(row.get('domain'), e)))
                 if sys.stderr.isatty():
-                    log('\r[*] correlated {}/{}'.format(n, len(look)), end='')
+                    log('\r\x1b[2Kchecking ownership {}/{}'.format(n, len(look)), end='')
         except KeyboardInterrupt:
             ex.shutdown(wait=False, cancel_futures=True)
             log(yel('\n[!] interrupted, reporting partial results'))
     if sys.stderr.isatty() and look:
-        log('')
+        log('\r\x1b[2K', end='')
 
-    results.sort(key=lambda r: (ORDER[r['verdict']], -r['threat'], -r['owner'], r['domain']))
+    results.sort(key=sort_key)
     threats = [r['domain'] for r in results if r['verdict'] != 'CLIENT-OWNED']
     malicious = [r['domain'] for r in results if r['verdict'] == 'LIKELY MALICIOUS']
     client = [r['domain'] for r in results if r['verdict'] == 'CLIENT-OWNED']
@@ -1424,8 +1510,13 @@ def main(argv=None):
     elif args.json:
         print(json.dumps({'baseline': base, 'results': results}, indent=2, default=str))
     else:
-        print()
-        print_table(results)
+        print_table(results, args.debug)
+        if args.available and available:
+            print()
+            print('unregistered, available to register ({}):'.format(len(available)))
+            wf = max(len(a.get('fuzzer', '')) for a in available) + 1
+            for a in sorted(available, key=lambda x: (x.get('fuzzer', ''), x['domain'])):
+                print('{:<{wf}} {}'.format(a.get('fuzzer', ''), a['domain'], wf=wf))
 
     if not args.no_files:
         os.makedirs(args.outdir, exist_ok=True)
@@ -1433,22 +1524,36 @@ def main(argv=None):
         with open(pre + '_turbo.json', 'w') as f:
             json.dump({'baseline': base, 'results': results, 'generated': datetime.now(timezone.utc),
                        'version': __version__, 'caveat': CAVEAT}, f, indent=2, default=str)
-        for suffix, items in (('_threats.txt', threats), ('_malicious.txt', malicious), ('_client.txt', client)):
+        lists = [('_lookalikes.txt', [r['domain'] for r in results]), ('_threats.txt', threats),
+                 ('_malicious.txt', malicious), ('_client.txt', client)]
+        if args.available:
+            lists.append(('_available.txt', sorted(a['domain'] for a in available)))
+        for suffix, items in lists:
             with open(pre + suffix, 'w') as f:
                 f.write('\n'.join(items) + ('\n' if items else ''))
+        import csv
+        with open(pre + '_lookalikes.csv', 'w', newline='') as f:
+            w = csv.writer(f)
+            w.writerow(['fuzzer', 'domain', 'ip', 'ns', 'mx', 'ownership', 'reason'])
+            for r in results:
+                w.writerow([r['fuzzer'], r['domain'], ' '.join(r['ips']), ' '.join(r['ns']), ' '.join(r['mx']),
+                            tag_of(r)[0], ', '.join(t for t, _ in r['reason'])])
 
-    summary = '[*] {} lookalikes: {} likely malicious, {} unknown, {} client owned  ({:.0f}s)'.format(
-        len(results), len(malicious), len(threats) - len(malicious), len(client), time.time() - t0)
+    counts = {}
+    for r in results:
+        counts[tag_of(r)[0]] = counts.get(tag_of(r)[0], 0) + 1
+    parts = [red('{} threat'.format(counts.get('THREAT', 0))), yel('{} unknown'.format(counts.get('UNKNOWN', 0))),
+             blu('{} likely client'.format(counts.get('LIKELY CLIENT', 0))),
+             grn('{} client'.format(counts.get('CLIENT', 0) + counts.get('CONFIRMED', 0)))]
     log('')
-    log(summary)
+    log('{} registered lookalikes: {}  ({:.0f}s)'.format(len(results), ', '.join(parts), time.time() - t0))
     if not args.no_files:
-        log('[*] wrote {0}_threats.txt (unknown + malicious), {0}_malicious.txt, {0}_client.txt, {0}_turbo.json'.format(
-            os.path.join(args.outdir, dom)))
-    if known:
+        log('files: {}_lookalikes.csv, _threats.txt, _malicious.txt, _client.txt, _turbo.json'.format(pre))
+    if known and args.debug:
         missed = sorted(k for k in known if k not in {r['domain'] for r in results} and k != dom)
         if missed:
-            log('[*] {} domains on the client list did not show up as lookalikes (outside the fuzzer set or not resolving)'.format(len(missed)))
-    log(yel('[!] ' + CAVEAT) if sys.stderr.isatty() else '[!] ' + CAVEAT)
+            log('[*] {} domains on the client list did not show up as lookalikes'.format(len(missed)))
+    log(yel(CAVEAT_SHORT) if not args.debug else yel(CAVEAT))
     return results
 
 
