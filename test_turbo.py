@@ -211,9 +211,9 @@ def scenario_tests(extra=(), quiet=False):
     check('ServFail row kept as unknown', R['ac.me-corp.com']['verdict'] == 'UNKNOWN')
     import csv
     rows = list(csv.DictReader(open(os.path.join(tmp, 'acme-corp.com_lookalikes.csv'))))
-    th = [x['domain'] for x in rows if x['ownership'] in ('THREAT', 'UNKNOWN')]
-    mal = [x['domain'] for x in rows if x['ownership'] == 'THREAT']
-    cl = [x['domain'] for x in rows if x['ownership'] in ('CLIENT', 'LIKELY CLIENT', 'CONFIRMED')]
+    th = [x['domain'] for x in rows if x['ownership'] in ('Threat', 'Unknown')]
+    mal = [x['domain'] for x in rows if x['ownership'] == 'Threat']
+    cl = [x['domain'] for x in rows if x['ownership'] in ('Client', 'Likely client', 'Confirmed')]
     check('only one file written (plus debug json in debug mode)', sorted(os.listdir(tmp)) ==
           ['acme-corp.com_debug.json', 'acme-corp.com_lookalikes.csv', 'dt.json', 'known.txt'], os.listdir(tmp))
     check('clone on its own makes a THREAT', R['acmecorp.biz']['verdict'] == 'LIKELY MALICIOUS', R['acmecorp.biz']['evidence'])
@@ -370,23 +370,26 @@ def simple_output_tests():
     lines = [l for l in out.splitlines() if l.strip()]
     first = lines[0].split()
     check('plain output starts with the biggest threat, no fuzzer column', first[:2] == ['acme-c0rp.com', '203.0.113.5'], lines[0])
+    check('no all caps tags or reasons', not any(w in out for w in ('THREAT', 'UNKNOWN', 'CLIENT SITE', 'ACCEPTS')))
+    check('reasons start with a capital', all(l.rstrip().split('  ')[-1].strip()[:1].isupper() for l in lines if 'Unknown' in l or 'Threat' in l), lines)
+    check('saved line', 'Saved to ' in err)
     check('fuzzer names not on screen', 'homoglyph' not in out and 'tld-swap' not in out)
-    check('threat line carries tag and short reason', 'THREAT' in lines[0] and 'ACCEPTS ANY MAIL' in lines[0], lines[0])
+    check('threat line carries tag and short reason', 'Threat' in lines[0] and 'Accepts any mail' in lines[0], lines[0])
     check('no scores or point values in plain output', '+40' not in out and 'owner ' not in out and 'threat 0' not in out)
     check('no baseline block in plain output', '[baseline]' not in err and 'registrar' not in err, err)
     check('one line header names ownership source', 'ownership: built in' in err.splitlines()[0], err.splitlines()[0])
     check('summary counts line', 'registered lookalikes: 3 threat, 3 unknown' in err, err)
     check('short caveat', "Confirm them against the client's own list" in err)
     tags = [l.split()[-1] for l in lines]
-    check('likely client tag for low confidence', any('LIKELY CLIENT' in l and 'acme-corpp.com' in l for l in lines))
-    check('confirmed tag from client list', any('CONFIRMED' in l and 'acme-corp.org' in l and 'on client list' in l for l in lines))
+    check('likely client tag for low confidence', any('Likely client' in l and 'acme-corpp.com' in l for l in lines))
+    check('confirmed tag from client list', any('Confirmed' in l and 'acme-corp.org' in l and 'On client list' in l for l in lines))
     csvf = open(os.path.join(tmp, 'acme-corp.com_lookalikes.csv')).read()
     check('csv for the client alert', csvf.startswith('domain,ip,ns,mx,ownership,reason') and 'acme-c0rp.com' in csvf)
     check('csv has every lookalike', csvf.count('\n') == len(R) + 1)
     check('plain mode writes only the csv', sorted(os.listdir(tmp)) == ['acme-corp.com_lookalikes.csv', 'dt.json', 'known.txt'], os.listdir(tmp))
     R2, out2, err2, tmp2 = scenario_tests(extra=['--plain', '--available'], quiet=True)
     check('--available lists unregistered permutations', 'available to register (1)' in out2 and 'acme-cosp.com' in out2
-          and 'acme-cosp.com,,,,AVAILABLE,not registered' in open(os.path.join(tmp2, 'acme-corp.com_lookalikes.csv')).read(), out2[-300:])
+          and 'acme-cosp.com,,,,Available,Not registered' in open(os.path.join(tmp2, 'acme-corp.com_lookalikes.csv')).read(), out2[-300:])
     R3, out3, *_ = scenario_tests(extra=[], quiet=True)
     check('--debug adds evidence lines', '+40 MX accepts mail for any recipient' in out3)
 

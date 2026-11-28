@@ -140,8 +140,8 @@ SHORT = {
     'tls_same_cert': 'client cert', 'tls_san': 'cert names client', 'tls_org': 'cert org is client',
     'reg_email': 'registrant is client', 'reg_org': 'registrant is client', 'registrar_bp_same': 'client registrar',
     'registrar_bp': 'brand protection registrar', 'mx_client_domain': 'client MX', 'mx_same_tenant': 'client MX',
-    'mx_same_shared': 'same mail service', 'mx_null': 'mail disabled', 't_mx_spy': 'ACCEPTS ANY MAIL',
-    't_mx_live': 'live MX', 't_login': 'LOGIN PAGE', 't_clone': 'CLONES CLIENT SITE', 't_parked': 'parked',
+    'mx_same_shared': 'same mail service', 'mx_null': 'mail disabled', 't_mx_spy': 'accepts any mail',
+    't_mx_live': 'live MX', 't_login': 'login page', 't_clone': 'clones client site', 't_parked': 'parked or for sale',
 }
 # Any of these on a domain with no client evidence makes it a THREAT, shown in red.
 DANGER_KEYS = {'t_mx_spy', 't_login', 't_clone'}
@@ -302,7 +302,7 @@ def red(s): return Col.c('1;31', s)
 def yel(s): return Col.c('1;33', s)
 def grn(s): return Col.c('1;32', s)
 def cya(s): return Col.c('36', s)
-def blu(s): return Col.c('1;34', s)
+def blu(s): return Col.c('1;94', s)
 def dim(s): return Col.c('2', s)
 def bold(s): return Col.c('1', s)
 
@@ -1258,7 +1258,7 @@ def correlate(net, b, entry, opts):
     else:
         reason = [(short(k), k in DANGER_KEYS) for p, _, k in t_sorted if p > 0][:3]
         if not reason and parked:
-            reason = [('parked', False)]
+            reason = [('parked or for sale', False)]
         if not reason:
             parent = reg_domain(d)
             label = d[:-(len(parent) + 1)] if d.endswith('.' + parent) else ''
@@ -1321,18 +1321,28 @@ def tag_of(r):
     """Display tag and colour: red THREAT, yellow UNKNOWN, blue LIKELY CLIENT, green CLIENT."""
     v, c = r['verdict'], r['confidence']
     if v == 'LIKELY MALICIOUS':
-        return 'THREAT', red
+        return 'Threat', red
     if v == 'UNKNOWN':
-        return 'UNKNOWN', yel
+        return 'Unknown', yel
     if c == 'confirmed':
-        return 'CONFIRMED', grn
+        return 'Confirmed', grn
     if c == 'low':
-        return 'LIKELY CLIENT', blu
-    return 'CLIENT', grn
+        return 'Likely client', blu
+    return 'Client', grn
+
+
+def reason_text(r, colour=True):
+    """Reasons joined into one phrase that starts with a capital letter."""
+    parts = []
+    for i, (t, is_red) in enumerate(r['reason']):
+        if i == 0:
+            t = t[:1].upper() + t[1:]
+        parts.append(red(t) if (is_red and colour) else t)
+    return ', '.join(parts)
 
 
 def sort_key(r):
-    rank = {'THREAT': 0, 'UNKNOWN': 1, 'LIKELY CLIENT': 2, 'CLIENT': 3, 'CONFIRMED': 4}[tag_of(r)[0]]
+    rank = {'Threat': 0, 'Unknown': 1, 'Likely client': 2, 'Client': 3, 'Confirmed': 4}[tag_of(r)[0]]
     return (rank, -r['threat'], -r['owner'], r['fuzzer'], r['domain'])
 
 
@@ -1357,9 +1367,9 @@ def print_table(results, debug=False):
     wm = max(len(x[3]) for x in rows) + 1
     for r, ip, ns, mx in rows:
         tag, col = tag_of(r)
-        reason = ', '.join(red(t) if is_red else t for t, is_red in r['reason'])
+        reason = reason_text(r)
         print('{} {:<{wi}} {:<{wn}} {:<{wm}} {} {}'.format(
-            Col.c('34', r['domain'].ljust(wd)), ip, ns, mx, col(tag.ljust(13)), reason,
+            Col.c('94', r['domain'].ljust(wd)), ip, ns, mx, col(tag.ljust(13)), reason,
             wi=wi, wn=wn, wm=wm).rstrip())
         if debug:
             print(dim('    {}  owner {} threat {}  {}  {}'.format(
@@ -1528,7 +1538,7 @@ def main(argv=None):
             print()
             print('unregistered, available to register ({}):'.format(len(available)))
             for a in sorted(available, key=lambda x: x['domain']):
-                print(Col.c('34', a['domain']))
+                print(Col.c('94', a['domain']))
 
     if not args.no_files:
         import csv
@@ -1539,10 +1549,10 @@ def main(argv=None):
             w.writerow(['domain', 'ip', 'ns', 'mx', 'ownership', 'reason'])
             for r in results:
                 w.writerow([r['domain'], ' '.join(r['ips']), ' '.join(r['ns']), ' '.join(r['mx']),
-                            tag_of(r)[0], ', '.join(t for t, _ in r['reason'])])
+                            tag_of(r)[0], reason_text(r, colour=False)])
             if args.available:
                 for a in sorted(available, key=lambda x: x['domain']):
-                    w.writerow([a['domain'], '', '', '', 'AVAILABLE', 'not registered'])
+                    w.writerow([a['domain'], '', '', '', 'Available', 'Not registered'])
         if args.debug:
             with open(os.path.join(args.outdir, dom + '_debug.json'), 'w') as f:
                 json.dump({'baseline': base, 'results': results, 'generated': datetime.now(timezone.utc),
@@ -1551,13 +1561,13 @@ def main(argv=None):
     counts = {}
     for r in results:
         counts[tag_of(r)[0]] = counts.get(tag_of(r)[0], 0) + 1
-    parts = [red('{} threat'.format(counts.get('THREAT', 0))), yel('{} unknown'.format(counts.get('UNKNOWN', 0))),
-             blu('{} likely client'.format(counts.get('LIKELY CLIENT', 0))),
-             grn('{} client'.format(counts.get('CLIENT', 0) + counts.get('CONFIRMED', 0)))]
+    parts = [red('{} threat'.format(counts.get('Threat', 0))), yel('{} unknown'.format(counts.get('Unknown', 0))),
+             blu('{} likely client'.format(counts.get('Likely client', 0))),
+             grn('{} client'.format(counts.get('Client', 0) + counts.get('Confirmed', 0)))]
     log('')
     log('{} registered lookalikes: {}  ({:.0f}s)'.format(len(results), ', '.join(parts), time.time() - t0))
     if not args.no_files:
-        log('saved: {}'.format(out_csv) + ('  (and {}_debug.json)'.format(dom) if args.debug else ''))
+        log('Saved to {}'.format(out_csv) + ('  (and {}_debug.json)'.format(dom) if args.debug else ''))
     if known and args.debug:
         missed = sorted(k for k in known if k not in {r['domain'] for r in results} and k != dom)
         if missed:
