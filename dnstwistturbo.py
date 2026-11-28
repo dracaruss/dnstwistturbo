@@ -189,8 +189,13 @@ SC_PATH = None
 def load_scopecheck(path=None):
     global SC, SC_PATH
     import importlib.util
+    import glob
+    parent = os.path.dirname(HERE)
+    # Sibling repo clones: ../IP-Scope-Checker/scopecheck.py first, then any ../*/scopecheck.py
+    siblings = [os.path.join(parent, 'IP-Scope-Checker', 'scopecheck.py')] + \
+        sorted(glob.glob(os.path.join(parent, '*', 'scopecheck.py')))
     cands = [path] if path else [os.environ.get('SCOPECHECK_PY'), os.path.join(HERE, 'scopecheck.py'),
-                                 os.path.join(os.getcwd(), 'scopecheck.py')]
+                                 os.path.join(os.getcwd(), 'scopecheck.py')] + siblings
     for p in cands:
         if not p or not os.path.isfile(p):
             continue
