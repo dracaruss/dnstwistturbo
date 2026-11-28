@@ -78,7 +78,7 @@ IPS = {
     '203.0.113.5': (14061, '203.0.113.0/24', 'DIGITALOCEAN-ASN, US', rdap_ip('NET-DO', 'DO-13', 'DigitalOcean, LLC', '203.0.113.0/24')),
     '192.0.2.50': (47846, '192.0.2.0/24', 'SEDO-AS SEDO GmbH, DE', rdap_ip('NET-SEDO', 'SEDO', 'Sedo GmbH', '192.0.2.0/24')),
     '145.0.0.1': (47583, '145.0.0.0/16', 'AS-HOSTINGER, CY', rdap_ip('NET-HST', 'HOSTINGER', 'Hostinger International', '145.0.0.0/16')),
-    '100.64.0.9': (64600, '100.64.0.0/16', 'SMALLHOST - Peak Hosting, US', rdap_ip('NET-PEAK', 'PEAK', 'Peak Hosting LLC', '100.64.0.0/16')),
+    '66.77.0.9': (64600, '66.77.0.0/16', 'SMALLHOST - Peak Hosting, US', rdap_ip('NET-PEAK', 'PEAK', 'Peak Hosting LLC', '66.77.0.0/16')),
 }
 
 DNS = {
@@ -160,11 +160,11 @@ LOOKALIKES = [
     {'fuzzer': 'tld-swap', 'domain': 'acmecorp.io', 'dns_ns': ['ns1.gandi.net']},
     {'fuzzer': 'subdomain', 'domain': 'ac.me-corp.com', 'dns_ns': ['!ServFail']},
     {'fuzzer': 'bitsquatting', 'domain': 'acme-cosp.com'},
-    {'fuzzer': 'insertion', 'domain': 'acme-coro.com', 'dns_a': ['100.64.0.9'], 'dns_mx': ['mx0a-00abc123.pphosted.com']},
+    {'fuzzer': 'insertion', 'domain': 'acme-coro.com', 'dns_a': ['66.77.0.9'], 'dns_mx': ['mx0a-00abc123.pphosted.com']},
 ]
 
 
-def run_scenario():
+def run_scenario(extra=()):
     tmp = tempfile.mkdtemp()
     js = os.path.join(tmp, 'dt.json')
     with open(js, 'w') as f:
@@ -175,12 +175,14 @@ def run_scenario():
     T.Net = FakeNet
     out, err = io.StringIO(), io.StringIO()
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-        res = T.main(['acme-corp.com', '--from-json', js, '--known', known, '-o', tmp, '--org', 'Acme Corp'])
+        res = T.main(['acme-corp.com', '--from-json', js, '--known', known, '-o', tmp, '-c', 'Acme Corp'] + list(extra))
     return {r['domain']: r for r in res}, out.getvalue(), err.getvalue(), tmp
 
 
-def scenario_tests():
-    R, out, err, tmp = run_scenario()
+def scenario_tests(extra=(), quiet=False):
+    R, out, err, tmp = run_scenario(extra)
+    if quiet:
+        return R, out, err, tmp
     print(err)
     print(out)
     v = lambda d: (R[d]['verdict'], R[d]['confidence'])
@@ -207,6 +209,7 @@ def scenario_tests():
     check('json file valid', json.load(open(os.path.join(tmp, 'acme-corp.com_turbo.json')))['caveat'])
     check('caveat printed', 'Confirm every verdict' in err)
     check('no ANSI in non tty output', '\x1b[' not in out)
+    return R, out, err, tmp
 
 
 def unit_tests():
@@ -279,9 +282,80 @@ def live_local_tests():
     hs.shutdown()
 
 
+SC_FILE = os.environ.get('SC_FILE') or os.path.join(os.path.dirname(os.path.abspath(__file__)), 'scopecheck.py')
+
+
+def sc_owner(ip):
+    asn, pre, asname, rd = IPS.get(ip, (0, '', '', None))
+    org = (rd or {}).get('entities', [{}])[0].get('vcardArray', [0, [[0, 0, 0, '']]])[1][0][3] if rd else asname.split(' - ')[-1].split(',')[0]
+    cidr = '{}/{}'.format(rd['cidr0_cidrs'][0]['v4prefix'], rd['cidr0_cidrs'][0]['length']) if rd else pre
+    return dict(org=org, netname=(rd or {}).get('name', ''), entities=[org], cidr=cidr, asn=str(asn) if asn else '',
+                asn_name=asname, country='US')
+
+
+def scopecheck_tests(baseline_results):
+    real_loader = T.load_scopecheck
+
+    def loader(path=None):
+        mod = real_loader(SC_FILE)
+        if mod:
+            mod.Owners.lookup = lambda self, ip: sc_owner(ip)
+        return mod
+    T.load_scopecheck = loader
+    R, out, err, tmp = scenario_tests(quiet=True)
+    check('scopecheck module imported', 'ownership scopecheck.py' in err, err[:400])
+    same = {d: r['verdict'] for d, r in R.items()} == {d: r['verdict'] for d, r in baseline_results.items()}
+    check('scopecheck ownership gives the same verdicts as built in', same,
+          {d: (r['verdict'], baseline_results[d]['verdict']) for d, r in R.items() if r['verdict'] != baseline_results[d]['verdict']})
+    check('scopecheck provider kind used (Cloudflare is cdn)', R['acme-corp.co']['ip_info']['kind'] == 'cdn' and R['acme-corp.co']['ip_info']['source'] == 'scopecheck')
+    check('scopecheck client name match on netblock', T.owner_matches_client(R['acme-corp.net']['ip_info'], ['Acme Corp']) == 'Acme Corp'
+          and T.owner_matches_client(R['acme-c0rp.com']['ip_info'], ['Acme Corp']) is None)
+
+    # seed the baseline from a scopecheck results folder
+    d = tempfile.mkdtemp()
+    rows = [
+        {'tier': 'green', 'base_note': 'IP leased from Peak Hosting LLC.', 'ips': ['66.77.0.9'], 'owners': {}, 'client_domain_hit': 'vpn.acmeholdings.com'},
+        {'tier': 'green', 'base_note': 'Registered to the client.', 'ips': ['64.1.2.200'],
+         'owners': {'64.1.2.200': {'cidr': '64.1.2.192/26', 'org': 'Acme Holdings Inc', 'asn': '7922'}}, 'client_domain_hit': ''},
+        {'tier': 'blue', 'base_note': 'AWS.', 'ips': ['52.1.1.1'], 'owners': {}, 'client_domain_hit': ''},
+        {'tier': 'red', 'base_note': 'Mimecast', 'ips': ['40.0.0.1'], 'owners': {}, 'client_domain_hit': ''},
+        {'tier': 'grey', 'base_note': 'Private IP', 'ips': ['10.0.0.5'], 'owners': {}, 'client_domain_hit': ''},
+    ]
+    json.dump(rows, open(os.path.join(d, 'results.json'), 'w'))
+    open(os.path.join(d, 'mail_domains.txt'), 'w').write('acme-mail.com\n')
+    R2, out2, err2, tmp2 = scenario_tests(extra=['--scopecheck', d, '-d', 'acme-intl.com,acme.de'], quiet=True)
+    base = json.load(open(os.path.join(tmp2, 'acme-corp.com_turbo.json')))['baseline']
+    check('scope IPs loaded, red and grey ignored', base['scope_ips'] == {'66.77.0.9': 'green', '64.1.2.200': 'green', '52.1.1.1': 'blue'}, base['scope_ips'])
+    check('client netblock from scopecheck', '64.1.2.192/26' in base['nets'])
+    check('scopecheck owner org becomes a client name', 'Acme Holdings Inc' in base['org_hints'])
+    check('scopecheck ASN not trusted (could be the ISP)', 7922 not in base['asns'])
+    check('client domains from scopecheck, mail_domains.txt and -d',
+          {'acmeholdings.com', 'acme-mail.com', 'acme-intl.com', 'acme.de'} <= set(base['bases']), base['bases'])
+    check('lookalike on an in scope IP is client high', R2['acme-coro.com']['verdict'] == 'CLIENT-OWNED' and R2['acme-coro.com']['confidence'] == 'high'
+          and any('in client scope' in e for e in R2['acme-coro.com']['evidence']), R2['acme-coro.com']['evidence'])
+    check('scope summary printed', 'IPs from scopecheck (2 testable, 1 with caveats), 1 client netblocks' in err2, err2[:600])
+    T.load_scopecheck = real_loader
+    T.SC = None
+
+    # a broken scopecheck.py must not kill the run
+    bad = os.path.join(tempfile.mkdtemp(), 'scopecheck.py')
+    open(bad, 'w').write('import sys\nsys.exit("Missing dependency: pip install rich")\n')
+    e = io.StringIO()
+    with contextlib.redirect_stderr(e):
+        m = real_loader(bad)
+    check('broken scopecheck import falls back cleanly', m is None and T.SC is None and 'built in' in e.getvalue())
+
+
 if __name__ == '__main__':
     unit_tests()
     live_local_tests()
-    scenario_tests()
+    real_loader = T.load_scopecheck
+    T.load_scopecheck = lambda path=None: None
+    R0, *_ = scenario_tests()
+    T.load_scopecheck = real_loader
+    if os.path.isfile(SC_FILE):
+        scopecheck_tests(R0)
+    else:
+        print('SKIP scopecheck tests: no scopecheck.py found (set SC_FILE)')
     print('\n{} failures'.format(len(FAILS)) if FAILS else '\nALL PASS')
     sys.exit(1 if FAILS else 0)

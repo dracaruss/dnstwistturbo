@@ -21,10 +21,18 @@ Requirements (Kali):  apt install dnstwist python3-dnspython python3-cryptograph
 A dnstwist.py sitting beside this script also works.
 
 Quick use:
-  python3 dnstwistturbo.py acme.com --org "Acme Corp"
+  python3 dnstwistturbo.py acme.com -c "Acme Corp"
+  python3 dnstwistturbo.py acme.com -c "Acme Corp" -d acme-mail.com --scopecheck scopecheck_20261127_101500/
   python3 dnstwistturbo.py acme.com --known client_domains.txt -o out/
   python3 dnstwistturbo.py acme.com --list > lookalikes.txt
   dnstwist -r -a -m -f json acme.com > dt.json; python3 dnstwistturbo.py acme.com --from-json dt.json
+
+scopecheck integration (one way, scopecheck never needs this tool):
+  When scopecheck.py sits beside this script, in the current folder, or at
+  $SCOPECHECK_PY, its RDAP ownership lookup, provider list and client name
+  matching are used, so both tools reach the same ownership answers.
+  --scopecheck DIR reads a finished scopecheck run and adds the client IPs,
+  netblocks registered to the client and client domains it verified.
 """
 
 __version__ = '1.0.0'
@@ -79,8 +87,11 @@ except ImportError:
 # --------------------------------------------------------------------------
 W = {
     # ownership evidence
+    'ip_scope':            45,   # IP scopecheck marked testable (green) for the client
     'ip_exact':            45,   # same IP as client, client not on shared infra
-    'ip_exact_shared':     10,   # same IP, but it is a shared CDN or cloud IP
+    'ip_exact_cloud':      30,   # same cloud IP as client (elastic IPs are per customer)
+    'ip_exact_hosting':    20,   # same hosting IP as client (may be shared hosting)
+    'ip_exact_shared':     10,   # same IP, but it is a shared CDN, SaaS or mail IP
     'ip_netblock':         40,   # inside a client netblock (non shared)
     'ip_org_hint':         40,   # netblock RDAP org matches --org
     'ip_asn':              25,   # same non shared ASN as client
@@ -156,6 +167,55 @@ SHARED_KW = [
     ('network solutions', 'Network Solutions'), ('team internet', 'Team Internet'),
     ('sedo', 'Sedo'), ('bodis', 'Bodis'),
 ]
+
+# Provider kind for the built in fallback, matching scopecheck's kinds.
+# Anything not listed here counts as hosting.
+PROVIDER_KIND = {
+    'Cloudflare': 'cdn', 'Akamai': 'cdn', 'Fastly': 'cdn', 'Imperva': 'cdn', 'Sucuri': 'cdn',
+    'Edgio': 'cdn', 'StackPath': 'cdn', 'AWS': 'cloud', 'Microsoft': 'cloud', 'Azure': 'cloud',
+    'Google': 'cloud', 'Google Cloud': 'cloud', 'Oracle Cloud': 'cloud', 'IBM Cloud': 'cloud',
+    'Alibaba': 'cloud', 'Tencent': 'cloud', 'GitHub': 'saas', 'Squarespace': 'saas', 'Wix': 'saas',
+    'Shopify': 'saas', 'WP Engine': 'saas', 'Vercel': 'saas', 'Netlify': 'saas', 'Heroku': 'saas',
+    'Sedo': 'parking', 'Bodis': 'parking', 'Team Internet': 'parking',
+}
+
+# scopecheck.py is imported when found beside this script, in the current
+# folder, at $SCOPECHECK_PY, or at --scopecheck-py. Its ownership lookup and
+# provider list then replace the built in ones, so both tools agree.
+SC = None
+SC_PATH = None
+
+
+def load_scopecheck(path=None):
+    global SC, SC_PATH
+    import importlib.util
+    cands = [path] if path else [os.environ.get('SCOPECHECK_PY'), os.path.join(HERE, 'scopecheck.py'),
+                                 os.path.join(os.getcwd(), 'scopecheck.py')]
+    for p in cands:
+        if not p or not os.path.isfile(p):
+            continue
+        try:
+            spec = importlib.util.spec_from_file_location('scopecheck', p)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            if hasattr(mod, 'Owners') and hasattr(mod, 'match_provider'):
+                SC, SC_PATH = mod, os.path.abspath(p)
+                return SC
+        except BaseException as e:          # scopecheck calls sys.exit when rich is missing
+            log(yel('[!] could not import {} ({}), using built in ownership logic'.format(p, e)))
+    return None
+
+
+def owner_matches_client(i, hints):
+    """Client name in the IP owner record. Uses scopecheck's matching when it is loaded."""
+    if not hints or not i:
+        return None
+    if SC is not None:
+        blob = SC.norm(' '.join([i.get('net_org') or '', i.get('net_name') or '', i.get('as_name') or '']
+                                + list(i.get('entities') or [])))
+        return next((h for h in hints if SC.norm(h) and SC.norm(h) in blob), None)
+    return org_match(i.get('net_org') or '', hints) or org_match(i.get('as_name') or '', hints)
+
 
 PARKING_NS = ('sedoparking.com', 'parkingcrew.net', 'bodis.com', 'above.com',
               'dan.com', 'undeveloped.com', 'afternic.com', 'hugedomains.com',
@@ -353,6 +413,7 @@ class Net:
         self.reg_sem = threading.Semaphore(4)
         self.rdap_sem = threading.Semaphore(6)
         self.res = None
+        self.sc_owners = SC.Owners(max(5, int(timeout * 2))) if SC is not None else None
         if HAVE_DNSPYTHON:
             ips = [n for n in (nameservers or []) if re.match(r'^[0-9a-fA-F:.]+$', n)]
             self.res = dns.resolver.Resolver(configure=not ips)
@@ -470,7 +531,22 @@ class Net:
 
     def _ip_info(self, ip):
         info = {'ip': ip, 'asn': None, 'prefix': None, 'as_name': None, 'net_handle': None,
-                'net_name': None, 'net_org': None, 'nets': [], 'provider': None, 'shared': False}
+                'net_name': None, 'net_org': None, 'nets': [], 'entities': [], 'provider': None,
+                'kind': None, 'shared': False, 'source': 'built in'}
+        if self.sc_owners is not None:
+            o = self.sc_owners.lookup(ip) or {}
+            t = SC.Target(raw=ip, kind='ip', host=ip, ips=[ip])
+            t.owners = {ip: o}
+            prov = SC.match_provider(t)
+            nets = [c.strip() for c in (o.get('cidr') or '').split(',') if c.strip()]
+            asn = str(o.get('asn') or '')
+            info.update(asn=int(asn) if asn.isdigit() else None, prefix=nets[0] if nets else None,
+                        as_name=o.get('asn_name') or None, net_handle=o.get('netname') or None,
+                        net_name=o.get('netname') or None, net_org=o.get('org') or None, nets=nets,
+                        entities=list(o.get('entities') or []), source='scopecheck')
+            if prov:
+                info.update(provider=prov['name'], kind=prov['kind'], shared=True)
+            return info
         asn, prefix = self.cymru(ip)
         if asn:
             info['asn'], info['prefix'] = asn, prefix
@@ -483,6 +559,7 @@ class Net:
             info['nets'] = info['nets'] + [prefix]
         prov = detect_provider(asn, info['as_name'], info['net_name'], info['net_org'])
         info['provider'], info['shared'] = prov, bool(prov)
+        info['kind'] = PROVIDER_KIND.get(prov, 'hosting') if prov else None
         return info
 
     # ---- HTTP probe ----
@@ -790,9 +867,53 @@ def analyse_http(fetches, domain, bases):
 # --------------------------------------------------------------------------
 # Baseline
 # --------------------------------------------------------------------------
-def build_baseline(net, domain, org_hints, known):
+def load_scopecheck_results(path):
+    """
+    Read a scopecheck output folder (or its results.json). Returns the client
+    assets scopecheck already verified: in scope IPs with their tier, netblocks
+    registered to the client, owner org names and client domains.
+    """
+    p = path if os.path.isfile(path) else os.path.join(path, 'results.json')
+    with open(p, encoding='utf-8') as f:
+        rows = json.load(f)
+    s = {'path': p, 'ips': {}, 'nets': set(), 'orgs': set(), 'domains': set()}
+    for t in rows:
+        tier = t.get('tier')
+        if tier not in ('green', 'blue'):
+            continue
+        for ip in t.get('ips') or []:
+            try:
+                if not ipaddress.ip_address(ip).is_global:
+                    continue
+            except ValueError:
+                continue
+            if s['ips'].get(ip) != 'green':
+                s['ips'][ip] = tier
+        if tier == 'green' and (t.get('base_note') or '').startswith('Registered to the client'):
+            for o in (t.get('owners') or {}).values():
+                for c in (o.get('cidr') or '').split(','):
+                    try:
+                        s['nets'].add(str(ipaddress.ip_network(c.strip(), strict=False)))
+                    except ValueError:
+                        pass
+                if o.get('org'):
+                    s['orgs'].add(o['org'])
+        if t.get('client_domain_hit'):
+            s['domains'].add(reg_domain(t['client_domain_hit']))
+    md = os.path.join(os.path.dirname(p), 'mail_domains.txt')
+    if os.path.isfile(md):
+        with open(md, encoding='utf-8') as f:
+            s['domains'] |= {x.strip().lower() for x in f if x.strip()}
+    s['domains'].discard('')
+    return s
+
+
+def build_baseline(net, domain, org_hints, known, extra_domains=(), scope=None):
     b = {'domain': domain, 'base': reg_domain(domain)}
+    scope = scope or {'ips': {}, 'nets': set(), 'orgs': set(), 'domains': set()}
+    org_hints = list(org_hints) + sorted(o for o in scope['orgs'] if o not in org_hints)
     bases = {b['base'], domain} | {reg_domain(k) for k in known} | set(known)
+    bases |= {d.lower().strip('.') for d in extra_domains} | scope['domains']
     ips = set(net.resolve(domain, 'A')) | set(net.resolve(domain, 'AAAA'))
     www = 'www.' + b['base']
     ips |= set(net.resolve(www, 'A')) | set(net.resolve(www, 'AAAA'))
@@ -811,12 +932,15 @@ def build_baseline(net, domain, org_hints, known):
     b['mx'] = sorted(set(clean(net.resolve(domain, 'MX'))) - {''})
     b['cert'] = net.tls_probe(domain) or net.tls_probe(www)
     b['reg'] = net.domain_reg(b['base'])
-    b['ips'] = sorted(ips)
     b['ip_info'] = [net.ip_info(ip) for ip in sorted(ips)]
     b['ip_info'] = [i for i in b['ip_info'] if i]
+    b['ips'] = sorted(ips | set(scope['ips']))
+    b['scope_ips'] = dict(scope['ips'])
     b['asns'] = sorted({i['asn'] for i in b['ip_info'] if i['asn'] and not i['shared']})
     b['all_asns'] = sorted({i['asn'] for i in b['ip_info'] if i['asn']})
-    b['nets'] = sorted({n for i in b['ip_info'] if not i['shared'] for n in i['nets']})
+    b['nets'] = sorted({n for i in b['ip_info'] if not i['shared'] for n in i['nets']} | scope['nets'])
+    b['scope_file'] = scope.get('path')
+    b['scope_nets'] = len(scope['nets'])
     b['host_orgs'] = sorted({i['net_org'] for i in b['ip_info'] if i['net_org'] and not i['shared']})
     orgs = list(org_hints)
     reg = b['reg'] or {}
@@ -833,6 +957,14 @@ def build_baseline(net, domain, org_hints, known):
 
 def print_baseline(b):
     log(bold('[baseline] {}'.format(b['domain'])))
+    log('  ownership {}'.format('scopecheck.py ({})'.format(SC_PATH) if SC is not None else 'built in (scopecheck.py not found)'))
+    if b.get('scope_file'):
+        n_green = sum(1 for v in b['scope_ips'].values() if v == 'green')
+        log('  scope     {} IPs from scopecheck ({} testable, {} with caveats), {} client netblocks'.format(
+            len(b['scope_ips']), n_green, len(b['scope_ips']) - n_green, b.get('scope_nets', 0)))
+    extra = [d for d in b['bases'] if d not in (b['domain'], b['base'])]
+    if extra:
+        log('  domains   {}'.format(', '.join(extra[:8]) + (' ...' if len(extra) > 8 else '')))
     for i in b['ip_info']:
         tag = '{} AS{} {}'.format(i['ip'], i['asn'] or '?', i['provider'] or i['as_name'] or i['net_org'] or '')
         log('  ip        {}{}'.format(tag.strip(), dim('  shared') if i['shared'] else ''))
@@ -889,11 +1021,18 @@ def correlate(net, b, entry, opts):
             continue
         best_host = best_host or i
         prov = i['provider']
-        if ip in b['ips']:
-            if i['shared']:
-                O('ip', 'ip_exact_shared', 'same IP as client on shared {}'.format(prov))
-            else:
+        if b.get('scope_ips', {}).get(ip) == 'green':
+            O('ip', 'ip_scope', 'IP is in client scope per scopecheck ({})'.format(ip))
+        elif ip in b['ips']:
+            kind = i.get('kind')
+            if not i['shared']:
                 O('ip', 'ip_exact', 'same IP as client ({})'.format(ip))
+            elif kind == 'cloud':
+                O('ip', 'ip_exact_cloud', 'same {} IP as client ({})'.format(prov, ip))
+            elif kind == 'hosting':
+                O('ip', 'ip_exact_hosting', 'same {} hosting IP as client, may be shared'.format(prov))
+            else:
+                O('ip', 'ip_exact_shared', 'same IP as client on shared {}'.format(prov))
         if not i['shared']:
             addr = ipaddress.ip_address(ip)
             for n in b['nets']:
@@ -907,8 +1046,8 @@ def correlate(net, b, entry, opts):
                 O('ip', 'ip_hostorg', 'same hosting org as client ({})'.format(i['net_org']))
         elif i['asn'] and i['asn'] in b['all_asns']:
             O('ip', 'ip_asn_shared', 'same shared provider as client ({})'.format(prov))
-        if i['net_org'] and b['org_hints'] and org_match(i['net_org'], b['org_hints']):
-            O('ip', 'ip_org_hint', 'netblock registered to {}'.format(i['net_org']))
+        if owner_matches_client(i, b['org_hints']):
+            O('ip', 'ip_org_hint', 'netblock registered to {}'.format(i['net_org'] or i['as_name']))
     if best_host:
         r['hosting'] = '{} AS{} {}'.format(best_host['ip'], best_host['asn'] or '?',
                                            best_host['provider'] or best_host['as_name'] or best_host['net_org'] or '').strip()
@@ -1129,8 +1268,13 @@ def main(argv=None):
         prog='dnstwistturbo.py',
         description='dnstwist plus ownership correlation: separates client defensive registrations from real lookalike threats.')
     p.add_argument('domain', help='client real domain, for example acme.com')
-    p.add_argument('--org', action='append', default=[], metavar='NAME',
-                   help='client legal or brand name, repeatable (strengthens RDAP, WHOIS and cert matching)')
+    p.add_argument('-c', '--client', '--org', dest='org', action='append', default=[], metavar='NAME',
+                   help='client name as it may appear in WHOIS or RDAP, repeatable (same as scopecheck -c)')
+    p.add_argument('-d', '--domain', dest='extra_domains', action='append', default=[], metavar='DOMAIN',
+                   help='other client domain, repeatable (same as scopecheck -d)')
+    p.add_argument('--scopecheck', metavar='DIR',
+                   help='scopecheck output folder or results.json; its verified client IPs, netblocks and domains seed the baseline')
+    p.add_argument('--scopecheck-py', metavar='FILE', help='path to scopecheck.py if it is not beside this script')
     p.add_argument('--known', metavar='FILE', help='client supplied list of their registered domains, one per line')
     p.add_argument('--from-json', metavar='FILE', help='use existing dnstwist JSON instead of running dnstwist')
     p.add_argument('-o', '--outdir', default='.', help='directory for output files (default: current)')
@@ -1141,7 +1285,7 @@ def main(argv=None):
     p.add_argument('-w', '--workers', type=int, default=20, help='correlation workers (default 20)')
     p.add_argument('--timeout', type=float, default=6.0, help='per request timeout in seconds (default 6)')
     p.add_argument('--fuzzers', help='dnstwist fuzzers, comma separated')
-    p.add_argument('-d', '--dictionary', metavar='FILE', help='dnstwist dictionary file')
+    p.add_argument('--dictionary', metavar='FILE', help='dnstwist dictionary file')
     p.add_argument('--tld', metavar='FILE', help='dnstwist TLD swap file')
     p.add_argument('--nameservers', help='DNS servers, comma separated (passed to dnstwist too)')
     p.add_argument('--no-http', action='store_true', help='skip HTTP redirect and content checks')
@@ -1173,11 +1317,24 @@ def main(argv=None):
                     known.add(line)
     args.known_set = known
 
+    # comma separated values work the same way they do in scopecheck
+    args.org = [x.strip() for c in args.org for x in c.split(',') if x.strip()]
+    args.extra_domains = [x.strip().lower() for c in args.extra_domains for x in c.split(',') if x.strip()]
+
+    load_scopecheck(args.scopecheck_py)
+    scope = None
+    if args.scopecheck:
+        try:
+            scope = load_scopecheck_results(args.scopecheck)
+        except (OSError, ValueError) as e:
+            log(red('[!] cannot read scopecheck results from {}: {}'.format(args.scopecheck, e)))
+            sys.exit(2)
+
     net = Net(timeout=args.timeout, nameservers=(args.nameservers or '').split(',') if args.nameservers else None)
 
     log(bold('dnstwistturbo {}  target {}'.format(__version__, dom)))
     t0 = time.time()
-    base = build_baseline(net, dom, args.org, known)
+    base = build_baseline(net, dom, args.org, known, args.extra_domains, scope)
     print_baseline(base)
 
     if args.from_json:
