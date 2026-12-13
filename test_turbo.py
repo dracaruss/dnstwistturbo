@@ -411,6 +411,70 @@ def simple_output_tests():
     check('--debug adds evidence lines', '+40 MX accepts mail for any recipient' in out3)
 
 
+def resolver_tests():
+    """Timeouts must be retried, never treated as 'not registered'."""
+    import dns.resolver, dns.exception, types
+    REAL = {
+        ('stella.net', 'NS'): ['ns1.ui-dns.de.'], ('stella.net', 'A'): ['1.2.3.4'], ('stella.net', 'MX'): ['10 mx.stella.net.'],
+        ('stelar.net', 'NS'): ['ns1.dan.com.'], ('stelar.net', 'A'): ['5.6.7.8'],
+        ('sellar.net', 'NS'): ['ns1.afternic.com.'], ('sellar.net', 'MX'): ['0 .'],
+        ('stellr.net', 'NS'): ['ns1.markmonitor.com.'],
+        ('stelr.net', 'NS'): ['ns1.x.com.'], ('stelr.net', 'A'): ['9.9.9.1'],
+    }
+    flaky = {'stella.net': 2, 'stelar.net': 1}   # time out this many times first
+    calls = {}
+
+    class Res:
+        def resolve(self, name, rtype):
+            k = (name, rtype)
+            calls[name] = calls.get(name, 0) + 1
+            if name == 'stllar.net' or (name == 'stellr.net' and rtype == 'MX'):
+                raise dns.exception.Timeout()
+            if calls[name] <= flaky.get(name, 0):
+                raise dns.exception.Timeout()
+            if k in REAL:
+                return REAL[k]
+            if any(n == name for n, _ in REAL):
+                raise dns.resolver.NoAnswer()
+            raise dns.resolver.NXDOMAIN()
+    orig_new, orig_pause = T._new_resolver, T.RETRY_PAUSES
+    T._new_resolver = lambda ns, t: Res()
+    T.RETRY_PAUSES = (0, 0, 0, 0)
+    T._tls_res.__dict__.clear()
+    a = types.SimpleNamespace(domain='stellar.net', threads=8, no_mxcheck=True, fuzzers='omission', dictionary=None,
+                              tld=None, nameservers=None, deep=False, debug=False, available=False)
+    REAL[('stellar.net', 'NS')] = ['ns1.stellar.net.']
+    rows = {r['domain']: r for r in T.run_dnstwist(a)}
+
+    # lying resolvers must stop the run
+    class AllNX:
+        def resolve(self, name, rtype):
+            raise dns.resolver.NXDOMAIN()
+
+    class Hijack:
+        def resolve(self, name, rtype):
+            return ['198.51.100.99']
+    for cls, word in ((AllNX, 'does not exist'), (Hijack, 'NXDOMAIN hijacking')):
+        T._new_resolver = lambda ns, t, c=cls: c()
+        e = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(e):
+                T.run_dnstwist(a)
+            stopped = False
+        except SystemExit:
+            stopped = True
+        check('lying resolver stops the run ({})'.format(cls.__name__), stopped and word in e.getvalue(), e.getvalue())
+    T._new_resolver, T.RETRY_PAUSES = orig_new, orig_pause
+    check('flaky domains recovered by retries with full records', rows.get('stella.net', {}).get('dns_mx') == ['mx.stella.net']
+          and rows.get('stelar.net', {}).get('dns_a') == ['5.6.7.8'], rows)
+    check('null MX kept as empty string', rows.get('sellar.net', {}).get('dns_mx') == [''], rows.get('sellar.net'))
+    check('NS only domain still registered', 'stellr.net' in rows)
+    check('nonexistent domains dropped', 'tellar.net' not in rows)
+    check('permanent timeouts reported, not hidden', a.dns_failed == ['stllar.net'] and 'stllar.net' not in rows, a.dns_failed)
+    check('missing MX after retries flagged as partial, records kept', a.dns_partial == ['stellr.net']
+          and rows.get('stellr.net', {}).get('dns_ns') == ['ns1.markmonitor.com'] and 'dns_mx' not in rows['stellr.net'], (a.dns_partial, rows.get('stellr.net')))
+
+
 def autodetect_tests():
     # mirror ~/labrat/<client>/{dnstwistturbo,IP-Scope-Checker/scopecheck_*}
     root = tempfile.mkdtemp()
@@ -444,6 +508,7 @@ if __name__ == '__main__':
     real_loader = T.load_scopecheck
     T.load_scopecheck = lambda path=None: None
     R0, *_ = scenario_tests()
+    resolver_tests()
     simple_output_tests()
     autodetect_tests()
     T.load_scopecheck = real_loader

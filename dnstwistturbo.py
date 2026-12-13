@@ -149,6 +149,9 @@ DANGER_KEYS = {'t_mx_spy', 't_login', 't_clone'}
 GENERIC_TITLES = {'home', 'homepage', 'welcome', 'index', 'default', 'untitled', 'coming soon', 'login', 'log in',
                   'sign in', 'loading', 'redirecting', 'just a moment...', '403 forbidden', '404 not found', 'access denied'}
 
+REQUEST_DNS_TIMEOUT = 3.0   # seconds per DNS query attempt
+RETRY_PAUSES = (0, 3, 10, 20)   # pause before each resolve round
+
 CLIENT_MIN = 35      # owner score needed to call client owned
 THREAT_MIN = 40      # threat score needed to call likely malicious
 
@@ -1313,6 +1316,182 @@ def _read_list(path, pattern):
         sys.exit(2)
 
 
+# --------------------------------------------------------------------------
+# Resolver with retries. dnstwist treats a timed out lookup the same as a
+# domain that does not exist, so under DNS throttling lookalikes silently
+# vanish or lose their A and MX records. Here a timeout is retried in slower
+# rounds, and anything that still fails is reported instead of hidden.
+# --------------------------------------------------------------------------
+_tls_res = threading.local()
+
+
+def _new_resolver(nameservers, timeout):
+    ips = [n for n in (nameservers or []) if re.match(r'^[0-9a-fA-F:.]+$', n)]
+    r = dns.resolver.Resolver(configure=not ips)
+    if ips:
+        r.nameservers = ips
+    r.timeout, r.lifetime, r.rotate = timeout, timeout * 2, True
+    return r
+
+
+def _q(res, name, rtype):
+    """(records, status) where status is ok, nodata, nx, servfail or fail (timeout)."""
+    try:
+        ans = res.resolve(name, rtype)
+    except dns.resolver.NXDOMAIN:
+        return [], 'nx'
+    except dns.resolver.NoAnswer:
+        return [], 'nodata'
+    except dns.resolver.NoNameservers:
+        return [], 'servfail'
+    except Exception:
+        return [], 'fail'
+    return sorted({str(x).split(' ')[-1].rstrip('.').lower() for x in ans}), 'ok'
+
+
+def _resolve_one(domain, nameservers, timeout, final, memo):
+    """
+    Records for one permutation, or None when it should be retried. Answers
+    that came back are kept in memo, so a retry only repeats failed queries.
+    In the final round a query that still times out is given up on, and the
+    domain is flagged dns_partial so the gap is reported, never hidden.
+    """
+    res = getattr(_tls_res, 'r', None)
+    if res is None:
+        res = _tls_res.r = _new_resolver(nameservers, timeout)
+
+    def ask(rtype):
+        if rtype not in memo:
+            v, st = _q(res, domain, rtype)
+            if st == 'fail' or (st == 'servfail' and not final):
+                if not final:
+                    return None
+                st = 'fail'
+            memo[rtype] = (v, st)
+        return memo[rtype]
+    rec, partial = {}, False
+    for key, rtype in (('dns_ns', 'NS'), ('dns_a', 'A'), ('dns_aaaa', 'AAAA')):
+        got = ask(rtype)
+        if got is None:
+            return None
+        v, st = got
+        if st == 'nx' and key == 'dns_ns':
+            return {}
+        if st == 'fail':
+            partial = True
+        elif st == 'servfail':
+            rec[key] = ['!ServFail']
+        elif v:
+            rec[key] = v
+    if clean(rec.get('dns_ns')) or clean(rec.get('dns_a')) or clean(rec.get('dns_aaaa')):
+        got = ask('MX')
+        if got is None:
+            return None
+        if got[1] == 'fail':
+            partial = True
+        elif got[0]:
+            rec['dns_mx'] = got[0]
+    if partial:
+        if not rec:
+            return None          # nothing at all came back: counted as failed
+        rec['dns_partial'] = True
+    return rec
+
+
+def resolver_sanity(origin, nameservers):
+    """None if the resolver can be trusted, otherwise the reason it cannot."""
+    import random
+    import string
+    res = _new_resolver(nameservers, REQUEST_DNS_TIMEOUT)
+    seen = set()
+    for _ in range(3):
+        for rtype in ('NS', 'A'):
+            v, st = _q(res, origin, rtype)
+            seen.add(st)
+            if st in ('ok', 'nodata'):
+                break
+        else:
+            continue
+        break
+    else:
+        if seen == {'nx'}:
+            return '{} itself comes back as "does not exist", so the resolver is filtering or broken'.format(origin)
+        return 'the resolver did not answer for {} (timeouts)'.format(origin)
+    fake = 'xq' + ''.join(random.choice(string.ascii_lowercase) for _ in range(18)) + '.com'
+    v, st = _q(res, fake, 'A')
+    if st == 'ok' and v:
+        return 'a made up domain ({}) resolved to {}, so the resolver answers every name (NXDOMAIN hijacking)'.format(fake, v[0])
+    return None
+
+
+def resolve_permutations(fuzz, origin, args):
+    ns = args.nameservers.split(',') if args.nameservers else None
+    bad = resolver_sanity(origin, ns)
+    if bad:
+        log(red('[!] DNS check failed: {}.'.format(bad)))
+        log(red('    Results would be wrong. Fix DNS or rerun with --nameservers 1.1.1.1,8.8.8.8,9.9.9.9'))
+        sys.exit(2)
+    perms = {p['domain']: p for p in fuzz.domains}
+    pending = list(perms)
+    total, results = len(pending), {}
+    memos = {d: {} for d in pending}
+    rounds = list(zip([args.threads, max(4, args.threads // 4), max(2, args.threads // 8), 2], RETRY_PAUSES))
+    t0 = time.time()
+    try:
+        for i, (threads, pause) in enumerate(rounds):
+            if not pending:
+                break
+            final = i == len(rounds) - 1
+            if pause:
+                if sys.stderr.isatty():
+                    log('\r\x1b[2K[*] {} lookups timed out, retrying slower in {}s'.format(len(pending), pause), end='')
+                time.sleep(pause)
+            retry = []
+            with cf.ThreadPoolExecutor(max_workers=threads) as ex:
+                futs = {ex.submit(_resolve_one, d, args.nameservers.split(',') if args.nameservers else None,
+                                  REQUEST_DNS_TIMEOUT, final, memos[d]): d for d in pending}
+                for n, fut in enumerate(cf.as_completed(futs), 1):
+                    d = futs[fut]
+                    rec = fut.result()
+                    if rec is None:
+                        retry.append(d)
+                    else:
+                        results[d] = rec
+                    if sys.stderr.isatty() and n % 10 == 0:
+                        found = sum(1 for r in results.values() if r)
+                        log('\r\x1b[2K[*] resolving {}/{} lookalikes, {} registered, {} to retry  {}s'.format(
+                            len(results), total, found, len(retry), int(time.time() - t0)), end='')
+            pending = retry
+    except KeyboardInterrupt:
+        log(yel('\n[!] interrupted, keeping what resolved so far'))
+    if sys.stderr.isatty():
+        log('\r\x1b[2K', end='')
+
+    # MX honeypot check (dnstwist's own probe on port 25)
+    regd = [d for d, r in results.items() if clean(r.get('dns_mx')) and r['dns_mx'][0] and d != origin]
+    if regd and not args.no_mxcheck and dnstwist is not None:
+        def spy(d):
+            try:
+                return d, dnstwist.Scanner._mxcheck(None, results[d]['dns_mx'][0], origin, d)
+            except Exception:
+                return d, False
+        with cf.ThreadPoolExecutor(max_workers=16) as ex:
+            for d, hit in ex.map(spy, regd):
+                if hit:
+                    results[d]['mx_spy'] = True
+
+    rows = []
+    for d, p in perms.items():
+        r = results.get(d)
+        if r is None:
+            continue
+        if r or args.available:
+            rows.append(dict(fuzzer=p['fuzzer'], domain=d, **r))
+    args.dns_failed = sorted(pending)
+    args.dns_partial = sorted(d for d, r in results.items() if r.get('dns_partial'))
+    return rows
+
+
 def run_dnstwist(args):
     """Generate permutations with dnstwist's Fuzzer, trim homoglyphs unless --deep, resolve with its Scanner."""
     if dnstwist is None:
@@ -1343,6 +1522,9 @@ def run_dnstwist(args):
         if args.debug and trimmed:
             log('[*] trimmed {} unlikely double Unicode homoglyphs (use --deep to keep them)'.format(trimmed))
 
+    if HAVE_DNSPYTHON:
+        return resolve_permutations(fuzz, url.domain, args)
+    # Fallback without dnspython: dnstwist's own scanner (A records only, no retries)
     jobs = queue.Queue()
     for p in fuzz.domains:
         jobs.put(p)
@@ -1486,7 +1668,7 @@ def main(argv=None):
     p.add_argument('--list', action='store_true', help='print only unknown and malicious domains to stdout, for piping')
     p.add_argument('--json', action='store_true', help='print full JSON results to stdout')
     p.add_argument('--no-files', action='store_true', help='do not write output files')
-    p.add_argument('-t', '--threads', type=int, default=64, help='dnstwist resolver threads (default 64)')
+    p.add_argument('-t', '--threads', type=int, default=32, help='DNS resolver threads (default 32)')
     p.add_argument('--deep', action='store_true', help='keep every dnstwist homoglyph, including double Unicode swaps (much slower on long names)')
     p.add_argument('-w', '--workers', type=int, default=20, help='correlation workers (default 20)')
     p.add_argument('--timeout', type=float, default=6.0, help='per request timeout in seconds (default 6)')
@@ -1637,6 +1819,17 @@ def main(argv=None):
              grn('{} client'.format(counts.get('Client', 0) + counts.get('Confirmed', 0)))]
     log('')
     log('{} registered lookalikes: {}  ({:.0f}s)'.format(len(results), ', '.join(parts), time.time() - t0))
+    failed = getattr(args, 'dns_failed', [])
+    partial = getattr(args, 'dns_partial', [])
+    if failed:
+        log(red('[!] {} lookalikes could not be resolved after 4 tries, so this list may be missing domains.'.format(len(failed))))
+    if partial:
+        log(red('[!] {} lookalikes are missing some records (IP, NS or MX) because lookups timed out: {}'.format(
+            len(partial), ', '.join(partial[:8]) + (' ...' if len(partial) > 8 else ''))))
+    if failed or partial:
+        log(red('    Your DNS resolver is throttling. Rerun with --nameservers 1.1.1.1,8.8.8.8,9.9.9.9 -t 16'))
+        if args.debug and failed:
+            log('    ' + ', '.join(failed[:40]) + (' ...' if len(failed) > 40 else ''))
     log('')
     if not args.no_files:
         log('Saved to {}'.format(out_csv) + ('  (and {}_debug.json)'.format(dom) if args.debug else ''))
