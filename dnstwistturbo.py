@@ -44,6 +44,7 @@ import html
 import ipaddress
 import json
 import os
+import queue
 import re
 import socket
 import ssl
@@ -1277,38 +1278,105 @@ def correlate(net, b, entry, opts):
 # --------------------------------------------------------------------------
 # dnstwist driver
 # --------------------------------------------------------------------------
+def _homoglyph_fast(f):
+    """
+    Realistic homoglyphs only: every single Unicode swap, plus double swaps
+    that use plain ASCII lookalikes (rn for m, cl for d, 0 for o, 1 for l).
+    dnstwist's full set also does every double Unicode swap, which explodes
+    on long names (26,000+ for a 19 character name) for little extra value.
+    """
+    md = lambda a, b: {k: set(a.get(k, [])) | set(b.get(k, [])) for k in set(a) | set(b)}
+
+    def mix(d, glyphs):
+        for i, c in enumerate(d):
+            for g in glyphs.get(c, []):
+                yield d[:i] + g + d[i + 1:]
+        for i in range(len(d) - 1):
+            win = d[i:i + 2]
+            for c in {win[0], win[1], win}:
+                for g in glyphs.get(c, []):
+                    yield d[:i] + win.replace(c, g) + d[i + 2:]
+    uni = md(f.glyphs_ascii, f.glyphs_idn_by_tld.get(f.tld, f.glyphs_unicode))
+    out = set(mix(f.domain, uni))
+    asc = set(mix(f.domain, f.glyphs_ascii))
+    for r in list(asc):
+        asc |= set(mix(r, f.glyphs_ascii))
+    return out | asc
+
+
+def _read_list(path, pattern):
+    try:
+        with open(path, encoding='utf-8') as fh:
+            return [x for x in set(fh.read().lower().splitlines()) if re.match(pattern, x)]
+    except OSError as e:
+        log(red('[!] cannot read {}: {}'.format(path, e.strerror)))
+        sys.exit(2)
+
+
 def run_dnstwist(args):
+    """Generate permutations with dnstwist's Fuzzer, trim homoglyphs unless --deep, resolve with its Scanner."""
     if dnstwist is None:
         log(red('[!] dnstwist not found. apt install dnstwist, pip install dnstwist, or drop dnstwist.py beside this script.'))
         sys.exit(2)
     if not HAVE_DNSPYTHON:
         log(yel('[!] dnspython missing: dnstwist cannot pull NS or MX, and the MX honeypot check is disabled.'))
-    kw = dict(domain=args.domain, registered=True, format='null', all=True, threads=args.threads)
-    if not args.no_mxcheck:
-        kw['mxcheck'] = True
-    for k in ('fuzzers', 'dictionary', 'tld', 'nameservers'):
-        if getattr(args, k):
-            kw[k] = getattr(args, k)
-    done = threading.Event()
-
-    def ticker():
-        t0 = time.time()
-        while not done.wait(1):
-            if sys.stderr.isatty():
-                log('\r[*] dnstwist generating and resolving lookalikes {:>4}s'.format(int(time.time() - t0)), end='')
-    th = threading.Thread(target=ticker, daemon=True)
-    th.start()
+    fuzzers = [x.strip().lower() for x in args.fuzzers.split(',')] if args.fuzzers else []
+    dictionary = _read_list(args.dictionary, r'^(?:(?:xn--)[a-z0-9-]{3,59}|[a-z0-9-]{1,63})$') if args.dictionary else []
+    tlds = _read_list(args.tld, r'^[a-z0-9-]{2,63}(?:\.[a-z0-9-]{2,63})?$') if args.tld else []
     try:
-        rows = dnstwist.run(**kw) or []
+        url = dnstwist.UrlParser(args.domain)
+        fuzz = dnstwist.Fuzzer(url.domain, dictionary=dictionary, tld_dictionary=tlds)
+        fuzz.generate(fuzzers=fuzzers)
     except Exception as e:
-        done.set()
-        log(red('\n[!] dnstwist error: {}'.format(e)))
+        log(red('[!] dnstwist error: {}'.format(e)))
         sys.exit(2)
-    finally:
-        done.set()
-        if sys.stderr.isatty():
-            log('')
-    return rows
+    if not args.deep:
+        keep = set()
+        for label in _homoglyph_fast(fuzz):
+            try:
+                keep.add(dnstwist.idna.encode('.'.join(filter(None, [fuzz.subdomain, label, fuzz.tld]))).decode())
+            except Exception:
+                pass
+        full = sum(1 for x in fuzz.domains if x['fuzzer'] == 'homoglyph')
+        fuzz.domains = {x for x in fuzz.domains if x['fuzzer'] != 'homoglyph' or x['domain'] in keep}
+        trimmed = full - sum(1 for x in fuzz.domains if x['fuzzer'] == 'homoglyph')
+        if args.debug and trimmed:
+            log('[*] trimmed {} unlikely double Unicode homoglyphs (use --deep to keep them)'.format(trimmed))
+
+    jobs = queue.Queue()
+    for p in fuzz.domains:
+        jobs.put(p)
+    total = jobs.qsize()
+    workers = []
+    for _ in range(max(1, args.threads)):
+        w = dnstwist.Scanner(jobs)
+        w.id = 0
+        w.url = url
+        w.option_extdns = dnstwist.MODULE_DNSPYTHON
+        w.option_mxcheck = not args.no_mxcheck and dnstwist.MODULE_DNSPYTHON
+        if args.nameservers:
+            w.nameservers = args.nameservers.split(',')
+        w.useragent = 'Mozilla/5.0 dnstwistturbo/{}'.format(__version__)
+        w.start()
+        workers.append(w)
+    t0 = time.time()
+    try:
+        while any(w.is_alive() for w in workers):
+            time.sleep(0.5)
+            if sys.stderr.isatty():
+                done = total - jobs.qsize()
+                found = sum(1 for x in fuzz.domains if x.is_registered())
+                log('\r\x1b[2K[*] dnstwist resolving {}/{} lookalikes, {} registered so far  {}s'.format(
+                    done, total, found, int(time.time() - t0)), end='')
+    except KeyboardInterrupt:
+        jobs.queue.clear()
+        for w in workers:
+            w.stop()
+        log(yel('\n[!] interrupted, keeping what resolved so far'))
+    if sys.stderr.isatty():
+        log('\r\x1b[2K', end='')
+    rows = fuzz.permutations(registered=not args.available, dns_all=True)
+    return [dict(x) for x in rows]
 
 
 # --------------------------------------------------------------------------
@@ -1418,7 +1486,8 @@ def main(argv=None):
     p.add_argument('--list', action='store_true', help='print only unknown and malicious domains to stdout, for piping')
     p.add_argument('--json', action='store_true', help='print full JSON results to stdout')
     p.add_argument('--no-files', action='store_true', help='do not write output files')
-    p.add_argument('-t', '--threads', type=int, default=32, help='dnstwist resolver threads (default 32)')
+    p.add_argument('-t', '--threads', type=int, default=64, help='dnstwist resolver threads (default 64)')
+    p.add_argument('--deep', action='store_true', help='keep every dnstwist homoglyph, including double Unicode swaps (much slower on long names)')
     p.add_argument('-w', '--workers', type=int, default=20, help='correlation workers (default 20)')
     p.add_argument('--timeout', type=float, default=6.0, help='per request timeout in seconds (default 6)')
     p.add_argument('--fuzzers', help='dnstwist fuzzers, comma separated')

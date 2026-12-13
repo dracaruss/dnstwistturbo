@@ -230,6 +230,12 @@ def scenario_tests(extra=(), quiet=False):
 
 
 def unit_tests():
+    import dnstwist
+    f = dnstwist.Fuzzer('matchmycolor.com')
+    fast = T._homoglyph_fast(f)
+    full = f._homoglyph()
+    check('fast homoglyphs are a small realistic subset', fast <= full and 150 < len(fast) < 400 and len(full) > 5000, (len(fast), len(full)))
+    check('fast keeps ascii double swaps and single unicode swaps', {'rnatchrnycolor', 'matchmyc0l0r', 'mätchmycolor'} <= fast)
     check('reg_domain co.uk', T.reg_domain('www.acme.co.uk') == 'acme.co.uk', T.reg_domain('www.acme.co.uk'))
     check('host_in suffix not substring', T.host_in('evilacme.com', ['acme.com']) is False and T.host_in('a.acme.com', ['acme.com']))
     check('org match suffix strip', T.org_match('ACME CORPORATION', ['Acme Corp']) == 'Acme Corp')
