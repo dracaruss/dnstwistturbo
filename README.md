@@ -75,7 +75,15 @@ Threat is shown in red. It means the lookalike shows a real danger sign, such as
 
 Each run saves one file, `<domain>_lookalikes.csv`, with the domain, IP, nameserver, mail server, ownership tag and reason for every lookalike. Add `--available` to also list the lookalikes nobody has registered yet, which the client may want to register defensively. They appear on screen and in the same CSV tagged Available.
 
-Add `--debug` to see the baseline fingerprint of the real domain, the fuzzer, the scores and the full evidence behind every tag. Debug mode also saves a `<domain>_debug.json` file with everything.
+Add `--debug` to see the baseline fingerprint of the real domain, the fuzzer, the scores and the full evidence behind every tag. Debug mode also saves a `<domain>_debug.json` file with everything.  
+
+## Updated  
+
+Slightly less coverage, but not substandard. Every other dnstwist check runs exactly as before, including typos, missing letters, wrong TLDs and the all-Cyrillic lookalike. Single Unicode swaps are still checked, and so are combined ASCII lookalikes like "rn" for "m".  
+  
+What's skipped by default is lookalikes with two Unicode characters swapped at once, like two accented letters in one name. Those are rarely registered, and modern browsers often show them as obvious punycode anyway. For short domains, or a final report on a high-value client, --deep runs the full set.  
+  
+test_turbo.py is a self check for the tool, not part of your recon. It runs fake lookalikes through the code to confirm nothing broke after a change, so you can ignore it or delete it.  
 
 ## Test
 
