@@ -478,6 +478,39 @@ def resolver_tests():
           and rows.get('stellr.net', {}).get('dns_ns') == ['ns1.markmonitor.com'] and 'dns_mx' not in rows['stellr.net'], (a.dns_partial, rows.get('stellr.net')))
 
 
+def wildcard_tests():
+    """theintegrationg.roup.com style noise must go; a deliberately created subdomain must stay."""
+    import dns.resolver, types
+
+    class Res:
+        def resolve(self, name, rtype):
+            if name == 'stellar.net' and rtype in ('NS', 'A'):
+                return ['ns1.stellar.net.'] if rtype == 'NS' else ['1.1.1.1']
+            if name.endswith('.ar.net'):                           # ar.net answers for any name
+                if rtype == 'A':
+                    return ['9.9.9.9']
+                raise dns.resolver.NoAnswer()
+            if name == 'ar.net' or name == 'llar.net':
+                raise dns.resolver.NoAnswer()
+            if name == 'ste.llar.net':                             # created on purpose, no wildcard
+                if rtype == 'A':
+                    return ['8.8.4.4']
+                raise dns.resolver.NoAnswer()
+            if name.endswith('.llar.net'):
+                raise dns.resolver.NXDOMAIN()
+            raise dns.resolver.NXDOMAIN()
+    orig_new, orig_pause = T._new_resolver, T.RETRY_PAUSES
+    T._new_resolver, T.RETRY_PAUSES = (lambda ns, t: Res()), (0, 0, 0, 0)
+    T._tls_res.__dict__.clear()
+    a = types.SimpleNamespace(domain='stellar.net', threads=4, no_mxcheck=True, fuzzers='subdomain', dictionary=None,
+                              tld=None, nameservers=None, deep=False, debug=False, available=True)
+    rows = {r['domain']: r for r in T.run_dnstwist(a)}
+    T._new_resolver, T.RETRY_PAUSES = orig_new, orig_pause
+    T._tls_res.__dict__.clear()
+    check('subdomain under a wildcard domain dropped, even with --available', 'stell.ar.net' not in rows, sorted(rows))
+    check('deliberately created subdomain kept', rows.get('ste.llar.net', {}).get('dns_a') == ['8.8.4.4'], sorted(rows))
+
+
 def shared_ip_tests():
     """Your stellare.net case: a parking IP that a client asset also uses must not make a lookalike client owned."""
     import types
@@ -602,6 +635,7 @@ if __name__ == '__main__':
     T.load_scopecheck = lambda path=None: None
     R0, *_ = scenario_tests()
     resolver_tests()
+    wildcard_tests()
     shared_ip_tests()
     smtp_tests()
     simple_output_tests()
