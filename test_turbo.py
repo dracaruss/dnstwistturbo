@@ -159,7 +159,7 @@ LOOKALIKES = [
     {'fuzzer': 'tld-swap', 'domain': 'acme-corp.net', 'dns_a': ['198.51.100.20'], 'dns_ns': ['ns1.acme-corp.com']},
     {'fuzzer': 'replacement', 'domain': 'acne-corp.com', 'dns_a': ['192.0.2.50'], 'dns_ns': ['ns1.sedoparking.com', 'ns2.sedoparking.com']},
     {'fuzzer': 'tld-swap', 'domain': 'acme-corp.co', 'dns_a': ['104.16.9.9'], 'dns_ns': ['kim.ns.cloudflare.com', 'lee.ns.cloudflare.com']},
-    {'fuzzer': 'repetition', 'domain': 'acmee-corp.com', 'dns_a': ['145.0.0.1'], 'dns_ns': ['ns1.dns-parking.com'], 'dns_mx': ['mx1.hostinger.com']},
+    {'fuzzer': 'repetition', 'domain': 'acmee-corp.com', 'dns_a': ['145.0.0.1'], 'dns_ns': ['ns1.dns-parking.com'], 'dns_mx': ['mx1.hostinger.com'], 'mx_check': 'unconfirmed'},
     {'fuzzer': 'tld-swap', 'domain': 'acme-corp.org', 'dns_ns': ['ns01.domaincontrol.com']},
     {'fuzzer': 'repetition', 'domain': 'acme-corpp.com', 'dns_ns': ['ns1.cscdns.net'], 'dns_mx': ['']},
     {'fuzzer': 'tld-swap', 'domain': 'acmecorp.io', 'dns_ns': ['ns1.gandi.net']},
@@ -381,6 +381,7 @@ def simple_output_tests():
     check('no all caps tags or reasons', not any(w in out for w in ('THREAT', 'UNKNOWN', 'CLIENT SITE', 'ACCEPTS')))
     check('reasons start with a capital', all(l.rstrip().split('  ')[-1].strip()[:1].isupper() for l in lines if 'Unknown' in l or 'Threat' in l), lines)
     check('saved line', 'Saved to ' in err)
+    check('unconfirmed mail check shown in the reason', any('acmee-corp.com' in l and 'mail check refused' in l for l in lines), lines)
     T.Col.on = True
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
@@ -501,6 +502,72 @@ def shared_ip_tests():
     check('parked domain gets no IP ownership credit', pk['verdict'] == 'UNKNOWN' and not pk['owner_evidence'], pk['evidence'] + pk['notes'])
 
 
+def smtp_tests():
+    import socketserver, types
+    seen = {}
+
+    class H(socketserver.StreamRequestHandler):
+        def handle(self):
+            mode = self.server.mode
+            if mode == 'tarpit':
+                import time as _t
+                _t.sleep(2)
+                return
+            if mode == 'refuse':
+                self.wfile.write(b'554 5.7.1 Your IP is on a blocklist\r\n')
+                return
+            self.wfile.write(b'220-mx.example ESMTP\r\n220 ready\r\n')
+            while True:
+                line = self.rfile.readline()
+                if not line:
+                    return
+                cmd = line.decode().upper()
+                if cmd.startswith('EHLO'):
+                    self.wfile.write(b'250-hello\r\n250 SIZE 1000\r\n')
+                elif cmd.startswith('MAIL'):
+                    self.wfile.write(b'250 ok\r\n' if '<>' in cmd else b'550 no\r\n')
+                elif cmd.startswith('RCPT'):
+                    key = cmd.strip()
+                    seen[key] = seen.get(key, 0) + 1
+                    if mode == 'accept' or (mode == 'greylist' and seen[key] > 1):
+                        self.wfile.write(b'250 ok\r\n')
+                    elif mode == 'greylist':
+                        self.wfile.write(b'451 4.7.1 greylisted, try again later\r\n')
+                    else:
+                        self.wfile.write(b'550 5.1.1 no such user\r\n')
+                elif cmd.startswith('QUIT'):
+                    self.wfile.write(b'221 bye\r\n')
+                    return
+
+    class Srv(socketserver.ThreadingTCPServer):
+        allow_reuse_address = True
+        daemon_threads = True
+    hosts = {'accept': '127.0.0.2', 'reject': '127.0.0.3', 'greylist': '127.0.0.4', 'tarpit': '127.0.0.5', 'refuse': '127.0.0.6'}
+    port = None
+    servers = []
+    for mode, host in hosts.items():
+        srv = Srv((host, port or 0), H)
+        port = port or srv.server_address[1]
+        srv.mode = mode
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        servers.append(srv)
+    old = (T.SMTP_PORT, T.SMTP_TIMEOUT, T.MX_RETRY_PAUSES)
+    T.SMTP_PORT, T.SMTP_TIMEOUT, T.MX_RETRY_PAUSES = port, 1.0, (0, 0, 0)
+    results = {'acc.com': {'dns_mx': ['127.0.0.2']}, 'rej.com': {'dns_mx': ['127.0.0.3']}, 'grey.com': {'dns_mx': ['127.0.0.4']},
+               'tar.com': {'dns_mx': ['127.0.0.5']}, 'ref.com': {'dns_mx': ['127.0.0.6']}}
+    a = types.SimpleNamespace()
+    T.mx_probe_all(results, list(results), a)
+    T.SMTP_PORT, T.SMTP_TIMEOUT, T.MX_RETRY_PAUSES = old
+    for srv in servers:
+        srv.shutdown()
+    got = {d: r.get('mx_check') for d, r in results.items()}
+    check('catch-all server detected', got['acc.com'] == 'accepts' and results['acc.com'].get('mx_spy'), got)
+    check('server rejecting unknown users is not a catch-all', got['rej.com'] == 'rejects' and not results['rej.com'].get('mx_spy'), got)
+    check('greylisting cleared by retry with the same address', got['grey.com'] == 'accepts', got)
+    check('stalling and refusing servers reported as unconfirmed, not clean', got['tar.com'] == 'unconfirmed' and got['ref.com'] == 'unconfirmed'
+          and a.mx_unconfirmed == ['ref.com', 'tar.com'], (got, a.mx_unconfirmed))
+
+
 def autodetect_tests():
     # mirror ~/labrat/<client>/{dnstwistturbo,IP-Scope-Checker/scopecheck_*}
     root = tempfile.mkdtemp()
@@ -536,6 +603,7 @@ if __name__ == '__main__':
     R0, *_ = scenario_tests()
     resolver_tests()
     shared_ip_tests()
+    smtp_tests()
     simple_output_tests()
     autodetect_tests()
     T.load_scopecheck = real_loader

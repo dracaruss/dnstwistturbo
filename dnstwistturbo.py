@@ -1099,7 +1099,7 @@ def correlate(net, b, entry, opts):
     raw_mx = [m for m in (entry.get('dns_mx') or []) if isinstance(m, str) and not m.startswith('!')]
     mx = sorted(set(raw_mx) - {''})
     r = {'domain': d, 'fuzzer': entry.get('fuzzer', ''), 'ips': a, 'ns': ns, 'mx': mx,
-         'mx_spy': bool(entry.get('mx_spy')), 'hosting': None}
+         'mx_spy': bool(entry.get('mx_spy')), 'mx_check': entry.get('mx_check'), 'hosting': None}
     parked = False
 
     # 1. IP by netblock and ASN, not exact address
@@ -1299,6 +1299,8 @@ def correlate(net, b, entry, opts):
         reason = [(short(k), False) for p, _, k in o_sorted if p >= 10][:2]
     else:
         reason = [(short(k), k in DANGER_KEYS) for p, _, k in t_sorted if p > 0][:3]
+        if r['mx_check'] == 'unconfirmed' and mx and not client_mx:
+            reason.append(('mail check refused', False))
         if not reason and parked:
             reason = [('parked or for sale', False)]
         if not reason:
@@ -1505,18 +1507,10 @@ def resolve_permutations(fuzz, origin, args):
     if sys.stderr.isatty():
         log('\r\x1b[2K', end='')
 
-    # MX honeypot check (dnstwist's own probe on port 25)
+    # Catch-all mail check on port 25
     regd = [d for d, r in results.items() if clean(r.get('dns_mx')) and r['dns_mx'][0] and d != origin]
-    if regd and not args.no_mxcheck and dnstwist is not None:
-        def spy(d):
-            try:
-                return d, dnstwist.Scanner._mxcheck(None, results[d]['dns_mx'][0], origin, d)
-            except Exception:
-                return d, False
-        with cf.ThreadPoolExecutor(max_workers=16) as ex:
-            for d, hit in ex.map(spy, regd):
-                if hit:
-                    results[d]['mx_spy'] = True
+    if regd and not args.no_mxcheck:
+        mx_probe_all(results, regd, args)
 
     rows = []
     for d, p in perms.items():
@@ -1528,6 +1522,120 @@ def resolve_permutations(fuzz, origin, args):
     args.dns_failed = sorted(pending)
     args.dns_partial = sorted(d for d, r in results.items() if r.get('dns_partial'))
     return rows
+
+
+# --------------------------------------------------------------------------
+# Catch-all mail check. Asks the lookalike's mail server whether it would
+# accept mail for a random address. dnstwist's version waits 5 seconds and
+# counts "try again later" as "no", so under spam filtering a real catch-all
+# silently looks clean. Here a deferral is retried, and anything that still
+# cannot be confirmed is reported as unconfirmed, never as clean.
+# --------------------------------------------------------------------------
+SMTP_TIMEOUT = 15.0
+SMTP_PORT = 25
+MX_RETRY_PAUSES = (0, 30, 60)
+
+
+def smtp_probe(mx, rcpt):
+    """accepts, rejects, refused (5xx before RCPT), deferred (4xx or tarpit) or unreachable."""
+    try:
+        sock = socket.create_connection((mx, SMTP_PORT), timeout=SMTP_TIMEOUT)
+    except Exception:
+        return 'unreachable'
+    try:
+        sock.settimeout(SMTP_TIMEOUT)
+        f = sock.makefile('rb')
+
+        def reply():
+            while True:
+                line = f.readline(2048)
+                if not line or len(line) < 3 or not line[:3].isdigit():
+                    return None
+                if line[3:4] != b'-':
+                    return int(line[:3])
+
+        def judge(code, ok):
+            if code is None:
+                return 'deferred'
+            if code // 100 == 4:
+                return 'deferred'
+            if code // 100 == 5:
+                return 'refused'
+            return None if code // 100 == ok else 'refused'
+        res = judge(reply(), 2)
+        if res:
+            return res
+        helo = socket.getfqdn() or 'localhost.localdomain'
+        sock.sendall('EHLO {}\r\n'.format(helo).encode())
+        if reply() != 250:
+            sock.sendall('HELO {}\r\n'.format(helo).encode())
+            res = judge(reply(), 2)
+            if res:
+                return res
+        sock.sendall(b'MAIL FROM:<>\r\n')
+        res = judge(reply(), 2)
+        if res:
+            return res
+        sock.sendall('RCPT TO:<{}>\r\n'.format(rcpt).encode())
+        code = reply()
+        try:
+            sock.sendall(b'QUIT\r\n')
+        except Exception:
+            pass
+        if code is None or code // 100 == 4:
+            return 'deferred'
+        return 'accepts' if code // 100 == 2 else 'rejects'
+    except socket.timeout:
+        return 'deferred'
+    except Exception:
+        return 'unreachable'
+    finally:
+        try:
+            sock.close()
+        except Exception:
+            pass
+
+
+def mx_probe_all(results, domains, args):
+    """Sets mx_check to accepts, rejects or unconfirmed (and mx_spy) on each domain's record."""
+    import random
+    import string
+    rcpt = {d: 'xq' + ''.join(random.choice(string.ascii_lowercase + string.digits) for _ in range(14)) + '@' + d
+            for d in domains}
+    pending = list(domains)
+    for i, pause in enumerate(MX_RETRY_PAUSES):
+        if not pending:
+            break
+        if pause:
+            if sys.stderr.isatty():
+                log('\r\x1b[2K[*] {} mail servers asked us to try again, retrying in {}s'.format(len(pending), pause), end='')
+            time.sleep(pause)
+        by_host = {}
+        for d in pending:
+            by_host.setdefault(results[d]['dns_mx'][0], []).append(d)
+
+        def run_host(item):
+            host, ds = item
+            return [(d, smtp_probe(host, rcpt[d])) for d in ds]   # one at a time per server
+        retry = []
+        with cf.ThreadPoolExecutor(max_workers=8) as ex:
+            for batch in ex.map(run_host, by_host.items()):
+                for d, res in batch:
+                    if res == 'accepts':
+                        results[d]['mx_check'], results[d]['mx_spy'] = 'accepts', True
+                    elif res == 'rejects':
+                        results[d]['mx_check'] = 'rejects'
+                    else:
+                        results[d]['mx_check'] = 'unconfirmed'
+                        if res in ('deferred', 'unreachable'):
+                            retry.append(d)
+                if sys.stderr.isatty():
+                    done = sum(1 for d in domains if results[d].get('mx_check'))
+                    log('\r\x1b[2K[*] checking mail servers {}/{}'.format(done, len(domains)), end='')
+        pending = retry
+    if sys.stderr.isatty():
+        log('\r\x1b[2K', end='')
+    args.mx_unconfirmed = sorted(d for d in domains if results[d].get('mx_check') == 'unconfirmed')
 
 
 def run_dnstwist(args):
@@ -1868,6 +1976,10 @@ def main(argv=None):
     if partial:
         log(red('[!] {} lookalikes are missing some records (IP, NS or MX) because lookups timed out: {}'.format(
             len(partial), ', '.join(partial[:8]) + (' ...' if len(partial) > 8 else ''))))
+    unconf = getattr(args, 'mx_unconfirmed', [])
+    if unconf:
+        log(red('[!] {} mail servers would not let us check for catch-all mail, so these may accept any mail: {}'.format(
+            len(unconf), ', '.join(unconf[:8]) + (' ...' if len(unconf) > 8 else ''))))
     if failed or partial:
         log(red('    Your DNS resolver is throttling. Rerun with --nameservers 1.1.1.1,8.8.8.8,9.9.9.9 -t 16'))
         if args.debug and failed:
