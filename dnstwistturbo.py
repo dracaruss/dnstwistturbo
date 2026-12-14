@@ -1507,14 +1507,6 @@ def resolve_permutations(fuzz, origin, args):
     if sys.stderr.isatty():
         log('\r\x1b[2K', end='')
 
-    # Lookalikes like theintegrationg.roup.com only resolve because roup.com, an
-    # unrelated domain, answers for any name. Drop those; keep a subdomain that
-    # exists on its own, because then someone created it on purpose.
-    wild = drop_wildcard_subdomains(results, ns)
-    if wild and args.debug:
-        log('[*] dropped {} lookalikes under unrelated domains that answer for any name: {}'.format(
-            len(wild), ', '.join(wild[:10]) + (' ...' if len(wild) > 10 else '')))
-
     # Catch-all mail check on port 25
     regd = [d for d, r in results.items() if clean(r.get('dns_mx')) and r['dns_mx'][0] and d != origin]
     if regd and not args.no_mxcheck:
@@ -1644,36 +1636,6 @@ def mx_probe_all(results, domains, args):
     if sys.stderr.isatty():
         log('\r\x1b[2K', end='')
     args.mx_unconfirmed = sorted(d for d in domains if results[d].get('mx_check') == 'unconfirmed')
-
-
-def drop_wildcard_subdomains(results, nameservers):
-    """Remove registered subdomain lookalikes whose parent domain answers for a random name. Returns what was dropped."""
-    import random
-    import string
-    cands = {}
-    for d, r in results.items():
-        if not r:
-            continue
-        parent = reg_domain(d)
-        if parent != d and d.endswith('.' + parent):
-            cands.setdefault(parent, []).append(d)
-    if not cands:
-        return []
-    res = _new_resolver(nameservers, REQUEST_DNS_TIMEOUT)
-    dropped = []
-    for parent, ds in cands.items():
-        probe = 'xq' + ''.join(random.choice(string.ascii_lowercase + string.digits) for _ in range(14)) + '.' + parent
-        answered = False
-        for rtype in ('A', 'AAAA', 'CNAME'):
-            v, st = _q(res, probe, rtype)
-            if st == 'ok' and v:
-                answered = True
-                break
-        if answered:
-            for d in ds:
-                results.pop(d, None)
-                dropped.append(d)
-    return sorted(dropped)
 
 
 def run_dnstwist(args):
@@ -2019,10 +1981,7 @@ def main(argv=None):
         log(red('[!] {} mail servers would not let us check for catch-all mail, so these may accept any mail: {}'.format(
             len(unconf), ', '.join(unconf[:8]) + (' ...' if len(unconf) > 8 else ''))))
     if failed or partial:
-        if args.nameservers:
-            log(red('    Your connection is losing DNS lookups even across several resolvers. Rerun from a more stable connection, such as a VPS.'))
-        else:
-            log(red('    Your DNS resolver is throttling. Rerun with --nameservers 1.1.1.1,8.8.8.8,9.9.9.9 -t 16'))
+        log(red('    Your DNS resolver is throttling. Rerun with --nameservers 1.1.1.1,8.8.8.8,9.9.9.9 -t 16'))
         if args.debug and failed:
             log('    ' + ', '.join(failed[:40]) + (' ...' if len(failed) > 40 else ''))
     log('')
