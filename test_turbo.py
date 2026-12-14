@@ -79,6 +79,8 @@ IPS = {
     '203.0.113.5': (14061, '203.0.113.0/24', 'DIGITALOCEAN-ASN, US', rdap_ip('NET-DO', 'DO-13', 'DigitalOcean, LLC', '203.0.113.0/24')),
     '192.0.2.50': (47846, '192.0.2.0/24', 'SEDO-AS SEDO GmbH, DE', rdap_ip('NET-SEDO', 'SEDO', 'Sedo GmbH', '192.0.2.0/24')),
     '145.0.0.1': (47583, '145.0.0.0/16', 'AS-HOSTINGER, CY', rdap_ip('NET-HST', 'HOSTINGER', 'Hostinger International', '145.0.0.0/16')),
+    '166.117.53.61': (16509, '166.117.0.0/16', 'AMAZON-02, US', rdap_ip('NET-GA', 'AMAZON-GA', 'Amazon Technologies Inc.', '166.117.0.0/16')),
+    '52.10.10.10': (16509, '52.0.0.0/11', 'AMAZON-02, US', rdap_ip('NET-AWS', 'AMAZON-EC2', 'Amazon Technologies Inc.', '52.0.0.0/11')),
     '66.77.0.9': (64600, '66.77.0.0/16', 'SMALLHOST - Peak Hosting, US', rdap_ip('NET-PEAK', 'PEAK', 'Peak Hosting LLC', '66.77.0.0/16')),
 }
 
@@ -475,6 +477,30 @@ def resolver_tests():
           and rows.get('stellr.net', {}).get('dns_ns') == ['ns1.markmonitor.com'] and 'dns_mx' not in rows['stellr.net'], (a.dns_partial, rows.get('stellr.net')))
 
 
+def shared_ip_tests():
+    """Your stellare.net case: a parking IP that a client asset also uses must not make a lookalike client owned."""
+    import types
+    net = FakeNet(timeout=1)
+    scope = {'ips': {'166.117.53.61': 'blue', '52.10.10.10': 'blue'}, 'nets': set(), 'orgs': set(), 'domains': set(), 'path': None}
+    e = io.StringIO()
+    with contextlib.redirect_stderr(e):
+        b = T.build_baseline(net, 'acme-corp.com', ['Acme Corp'], set(), (), scope)
+
+    def run(entry, counts):
+        o = types.SimpleNamespace(no_http=True, no_tls=True, no_whois=True, known_set=set(), ip_counts=counts)
+        return T.correlate(net, b, dict(entry, fuzzer='x'), o)
+    ga = run({'domain': 'acme-corpe.com', 'dns_a': ['166.117.53.61'], 'dns_ns': ['ns1.afternic.com'], 'dns_mx': ['']}, {'166.117.53.61': 1})
+    check('Global Accelerator parking IP gives no client credit', ga['verdict'] == 'UNKNOWN' and not any('IP' in x for x in ga['owner_evidence']), ga['evidence'] + ga['notes'])
+    one = run({'domain': 'acme-corpx.com', 'dns_a': ['52.10.10.10'], 'dns_mx': ['']}, {'52.10.10.10': 1})
+    check('a cloud IP used by one lookalike still counts', any('same AWS IP' in x for x in one['owner_evidence']) and one['verdict'] == 'CLIENT-OWNED', one['evidence'])
+    crowd = run({'domain': 'acme-corpx.com', 'dns_a': ['52.10.10.10'], 'dns_mx': ['']}, {'52.10.10.10': 3})
+    check('a cloud IP used by many lookalikes counts as shared', crowd['verdict'] == 'UNKNOWN' and any('3 lookalikes' in n for n in crowd['notes']), crowd['evidence'] + crowd['notes'])
+    own = run({'domain': 'acme-corpz.com', 'dns_a': ['198.51.100.20']}, {'198.51.100.20': 9})
+    check('client own netblock never treated as shared, however many lookalikes', any('client netblock' in x for x in own['owner_evidence']), own['evidence'] + own['notes'])
+    pk = run({'domain': 'acme-corpq.com', 'dns_a': ['198.51.100.20'], 'dns_ns': ['ns1.sedoparking.com']}, {'198.51.100.20': 1})
+    check('parked domain gets no IP ownership credit', pk['verdict'] == 'UNKNOWN' and not pk['owner_evidence'], pk['evidence'] + pk['notes'])
+
+
 def autodetect_tests():
     # mirror ~/labrat/<client>/{dnstwistturbo,IP-Scope-Checker/scopecheck_*}
     root = tempfile.mkdtemp()
@@ -509,6 +535,7 @@ if __name__ == '__main__':
     T.load_scopecheck = lambda path=None: None
     R0, *_ = scenario_tests()
     resolver_tests()
+    shared_ip_tests()
     simple_output_tests()
     autodetect_tests()
     T.load_scopecheck = real_loader

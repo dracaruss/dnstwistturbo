@@ -192,6 +192,30 @@ SHARED_KW = [
     ('sedo', 'Sedo'), ('bodis', 'Bodis'),
 ]
 
+# IPs shared by huge numbers of unrelated domains: anycast front doors,
+# domain parking and site builders. A lookalike on one of these says nothing
+# about who owns it, even when a client asset happens to use the same IP.
+SHARED_IP_NETS = [(ipaddress.ip_network(n), label) for n, label in (
+    ('166.117.0.0/16', 'AWS Global Accelerator'), ('15.197.0.0/16', 'AWS Global Accelerator'),
+    ('99.83.0.0/16', 'AWS Global Accelerator'), ('13.248.0.0/16', 'AWS Global Accelerator'),
+    ('3.33.128.0/17', 'AWS Global Accelerator'), ('76.223.0.0/16', 'AWS Global Accelerator'),
+    ('75.2.0.0/16', 'AWS Global Accelerator'), ('198.185.159.0/24', 'Squarespace'), ('198.49.23.0/24', 'Squarespace'),
+    ('23.227.38.0/24', 'Shopify'), ('185.230.60.0/22', 'Wix'), ('162.255.119.0/24', 'Namecheap parking'),
+    ('192.64.119.0/24', 'Namecheap parking'), ('103.224.182.0/23', 'Above.com parking'),
+    ('103.224.212.0/23', 'Above.com parking'), ('199.59.240.0/22', 'Bodis parking'), ('64.190.62.0/24', 'Sedo parking'),
+    ('91.195.240.0/23', 'Sedo parking'), ('185.53.176.0/22', 'Team Internet parking'),
+)]
+SHARED_IP_MIN = 3   # a cloud or hosting IP used by this many lookalikes in one run counts as shared
+
+
+def shared_ip_label(ip):
+    try:
+        a = ipaddress.ip_address(ip)
+    except ValueError:
+        return None
+    return next((label for n, label in SHARED_IP_NETS if a.version == n.version and a in n), None)
+
+
 # Provider kind for the built in fallback, matching scopecheck's kinds.
 # Anything not listed here counts as hosting.
 PROVIDER_KIND = {
@@ -560,6 +584,13 @@ class Net:
         return self.cached(('ipinfo', ip), lambda: self._ip_info(ip))
 
     def _ip_info(self, ip):
+        info = self._ip_info_raw(ip)
+        label = shared_ip_label(ip)
+        if info is not None and label:
+            info.update(provider=label, kind='shared ip', shared=True)
+        return info
+
+    def _ip_info_raw(self, ip):
         info = {'ip': ip, 'asn': None, 'prefix': None, 'as_name': None, 'net_handle': None,
                 'net_name': None, 'net_org': None, 'nets': [], 'entities': [], 'provider': None,
                 'kind': None, 'shared': False, 'source': 'built in'}
@@ -1079,6 +1110,11 @@ def correlate(net, b, entry, opts):
             continue
         best_host = best_host or i
         prov = i['provider']
+        crowd = getattr(opts, 'ip_counts', {}).get(ip, 0)
+        if i.get('kind') == 'shared ip' or (i['shared'] and crowd >= SHARED_IP_MIN):
+            info.append('IP {} is shared by many sites ({}), no ownership credit'.format(
+                ip, prov if i.get('kind') == 'shared ip' else '{} lookalikes on it'.format(crowd)))
+            continue
         if b.get('scope_ips', {}).get(ip) == 'green':
             O('ip', 'ip_scope', 'IP is in client scope per scopecheck ({})'.format(ip))
         elif ip in b['ips']:
@@ -1223,6 +1259,8 @@ def correlate(net, b, entry, opts):
 
     if parked:
         T('parked', 't_parked', 'parked')
+        if own.pop('ip', None):
+            info.append('parked, so its IP gives no ownership credit')
 
     owner = min(100, sum(v[0] for v in own.values()))
     threat = max(0, min(100, sum(v[0] for v in thr.values())))
@@ -1757,6 +1795,10 @@ def main(argv=None):
 
     results, n = [], 0
     with cf.ThreadPoolExecutor(max_workers=max(1, args.workers)) as ex:
+        args.ip_counts = {}
+        for row in look:
+            for ip in set(clean(row.get('dns_a')) + clean(row.get('dns_aaaa'))):
+                args.ip_counts[ip] = args.ip_counts.get(ip, 0) + 1
         futs = {ex.submit(correlate, net, base, row, args): row for row in look}
         try:
             for fut in cf.as_completed(futs):
